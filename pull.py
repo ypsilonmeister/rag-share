@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
+from filelock import FileLock
 
 BASE = os.environ.get("RAG_SHARE_DIR",
                       os.path.dirname(os.path.abspath(__file__)))
@@ -169,6 +170,11 @@ def main() -> int:
     token = get_access_token(key)
 
     os.makedirs(CORPUS, exist_ok=True)
+    with FileLock(os.path.join(CORPUS, ".pull.lock")):
+        return sync_corpus(token)
+
+
+def sync_corpus(token: str) -> int:
     manifest_path = os.path.join(CORPUS, "manifest.json")
     previous_manifest = {}
     if os.path.exists(manifest_path):

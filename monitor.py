@@ -16,14 +16,22 @@ import requests
 def check_freshness(corpus, max_age_minutes):
     if not math.isfinite(max_age_minutes) or max_age_minutes <= 0:
         raise ValueError("freshness threshold must be finite and positive")
-    marker = json.loads((corpus / "last-success.json").read_bytes())
+    from filelock import FileLock, Timeout
+
+    try:
+        with FileLock(corpus / ".pull.lock", timeout=300):
+            marker = json.loads((corpus / "last-success.json").read_bytes())
+            manifest = (corpus / "manifest.json").read_bytes()
+    except Timeout as error:
+        raise ValueError("timed out waiting for the pull lock") from error
+
     completed = datetime.fromisoformat(marker["completed_at"])
     if completed.tzinfo is None:
         raise ValueError("complete pull timestamp is missing a timezone")
     age = (datetime.now(timezone.utc) - completed).total_seconds()
     if not 0 <= age <= max_age_minutes * 60:
         raise ValueError("complete pull timestamp is stale or in the future")
-    generation = hashlib.sha256((corpus / "manifest.json").read_bytes()).hexdigest()
+    generation = hashlib.sha256(manifest).hexdigest()
     if generation != marker["manifest_sha256"]:
         raise ValueError("manifest differs from the last complete pull")
     print(f"OK pull completed_at={completed.isoformat()} manifest_sha256={generation}")

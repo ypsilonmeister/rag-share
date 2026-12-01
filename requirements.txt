@@ -6,3 +6,4 @@ numpy
 requests
 cryptography
 PyYAML>=6.0
+filelock

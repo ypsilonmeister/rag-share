@@ -28,6 +28,8 @@ journalctl --user -u rag-share.service -g 'indexed|watcher reload failed' --utc
 
 同じ `RAG_SHARE_DIR` を指定して `python monitor.py freshness` を実行する。成功記録がない、時刻が未来または既定の 90 分を超過した、現在の manifest ハッシュが記録と異なる場合に終了コード 1 を返す。90 分は既定の pull 間隔 30 分を前提とした初期値で、周期と処理時間に合わせて `--max-age-minutes` を調整できる。manifest が変わらない部分失敗では、前回の成功時刻からの経過で検知する。
 
+pull と鮮度監視は、同じ `corpus/.pull.lock` を使って更新と読み取りを同期する。鮮度監視は pull の完了を最大 5 分待ち、待機時間を超えるとロックのタイムアウトを報告する。両方の実行ユーザーが同じ corpus ディレクトリに書き込めるようにする。
+
 systemd では `systemd/rag-share-freshness.service` と `.timer` のパスを配備先に合わせてユーザーユニットとして配置し、`systemctl --user daemon-reload` と `systemctl --user enable --now rag-share-freshness.timer` で有効化する。15 分ごとの判定を journal で確認し、通知は配備先の systemd 失敗通知に接続する。コンテナ配備では同じデータボリューム上でこのコマンドを定期実行し、終了コードを監視する。
 
 ## 公開経路の監視

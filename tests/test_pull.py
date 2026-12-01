@@ -1,11 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
 import requests
+import monitor
 import pull
 
 
@@ -112,9 +115,37 @@ class PullTests(unittest.TestCase):
                 self.assertEqual(self.run_pull(result=(f"error-http-{status}", None)), code)
                 self.assertEqual(marker.read_bytes(), first)
                 self.assertNotEqual(json.loads(first)["manifest_sha256"], generation())
+                with self.assertRaisesRegex(ValueError, "manifest differs"):
+                    monitor.check_freshness(self.corpus, 90)
         self.assertEqual(self.run_pull(), 0)
         self.assertNotEqual(marker.read_bytes(), first)
         self.assertEqual(json.loads(marker.read_bytes())["manifest_sha256"], generation())
+
+    def test_freshness_waits_for_complete_update(self):
+        self.assertEqual(self.run_pull(), 0)
+        self.current["modifiedTime"] = "3"
+        real_write = pull.write_atomic
+        started = Event()
+
+        def check():
+            started.set()
+            monitor.check_freshness(self.corpus, 90)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            probe = None
+
+            def write(path, data):
+                nonlocal probe
+                real_write(path, data)
+                if path == pull.STATE_PATH:
+                    probe = executor.submit(check)
+                    self.assertTrue(started.wait(timeout=5))
+                    with self.assertRaises(TimeoutError):
+                        probe.result(timeout=0.25)
+
+            with patch.object(pull, "write_atomic", side_effect=write):
+                self.assertEqual(self.run_pull(), 0)
+            probe.result(timeout=5)
 
     def test_state_write_failure_does_not_record_complete_pull(self):
         real_write = pull.write_atomic
