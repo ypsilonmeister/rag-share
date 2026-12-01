@@ -257,22 +257,46 @@ def pull_locked() -> int:
             "webViewLink": f.get("webViewLink", ""),
             "text_file": text_file,
         }
-    if not manifest:
-        stage.rmdir()
-    for fid in previous_manifest.keys() - manifest.keys():
-        print(f"removed: {fid}")
-    # The manifest is the commit point. Keep the staged directory if execution
-    # is interrupted near the replace. The next pull checks what was published.
-    write_atomic(manifest_path,
-                 json.dumps(manifest, ensure_ascii=False, indent=1).encode())
-    # Retire files from the old flat layout only after publishing their
-    # replacements. Readers holding the old manifest can retry if one is gone.
-    for fid, meta in previous_manifest.items():
-        if meta.get("text_file") == fid + ".txt" and Path(fid).name == fid:
-            try:
-                Path(CORPUS, meta["text_file"]).unlink(missing_ok=True)
-            except OSError as exc:
-                print(f"legacy text cleanup failed: {exc}", file=sys.stderr)
+    legacy_files = {meta["text_file"] for fid, meta in previous_manifest.items()
+                    if meta.get("text_file") == fid + ".txt" and Path(fid).name == fid}
+    cleanup_path = Path(CORPUS, ".legacy-cleanup.json")
+    pending = set()
+    if cleanup_path.exists():
+        pending.update(json.loads(cleanup_path.read_text(encoding="utf-8")))
+    if legacy_files - pending:
+        pending.update(legacy_files)
+        # Persist the exact paths before the manifest stops referencing them.
+        write_atomic(str(cleanup_path), json.dumps(sorted(pending)).encode())
+    # A fresh download can repair a missing body with the same Drive metadata.
+    # Only reused bodies can keep their published paths.
+    unchanged = (os.path.exists(manifest_path) and not legacy_files
+                 and not added and not updated
+                 and manifest.keys() == previous_manifest.keys()
+                 and all(dict(meta, text_file=previous_manifest[fid]["text_file"])
+                         == previous_manifest[fid] for fid, meta in manifest.items()))
+    if unchanged or not manifest:
+        shutil.rmtree(stage)
+    if not unchanged:
+        for fid in previous_manifest.keys() - manifest.keys():
+            print(f"removed: {fid}")
+        # The manifest is the commit point. Keep the staged directory if
+        # execution is interrupted near the replace.
+        write_atomic(manifest_path,
+                     json.dumps(manifest, ensure_ascii=False, indent=1).encode())
+    # A retry can finish cleanup after an interruption at the commit point.
+    active_paths = {meta["text_file"] for meta in
+                    (previous_manifest if unchanged else manifest).values()}
+    remaining = pending & active_paths
+    for filename in sorted(pending - active_paths):
+        if Path(filename).name != filename or not filename.endswith(".txt"):
+            continue
+        try:
+            Path(CORPUS, filename).unlink(missing_ok=True)
+        except OSError as exc:
+            remaining.add(filename)
+            print(f"legacy text cleanup failed: {exc}", file=sys.stderr)
+    if pending and not remaining:
+        cleanup_path.unlink()
     print(f"PULL DONE files={len(manifest)} added={added} updated={updated} "
           f"skipped={skipped} failed={failed}")
     return 1 if failed else 0

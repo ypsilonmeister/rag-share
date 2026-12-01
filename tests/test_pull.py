@@ -7,8 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
 import requests
 import pull
+import server
 
 
 class PullTests(unittest.TestCase):
@@ -96,6 +98,26 @@ class PullTests(unittest.TestCase):
                 self.assertEqual(self.manifest(), {"note": self.old})
                 self.assertEqual((self.corpus / "note.txt").read_text(), "old text")
 
+    def test_unchanged_pull_during_index_build_allows_switch(self):
+        self.assertEqual(self.run_pull(), 0)
+        manifest = self.manifest()
+        index = server.Index()
+
+        def embed(parts):
+            self.assertEqual(self.run_pull(), 0)
+            return np.ones((len(parts), 768), dtype=np.float32)
+
+        with patch.multiple(server, CORPUS_DIR=str(self.corpus),
+                            MANIFEST_PATH=str(self.corpus / "manifest.json")), \
+             patch.object(index, "_embed", side_effect=embed) as embedding:
+            for _ in range(3):
+                index.maybe_reload()
+
+        self.assertIn("note", index.files)
+        self.assertEqual(index.files["note"]["text"], "new text")
+        self.assertEqual(self.manifest(), manifest)
+        self.assertEqual(embedding.call_count, 1)
+
     def test_interruption_before_manifest_replace_keeps_old_generation(self):
         self.assertEqual(self.run_pull(), 0)
         previous = self.manifest()
@@ -136,10 +158,13 @@ class PullTests(unittest.TestCase):
 
     def test_interruption_after_manifest_replace_keeps_new_generation(self):
         publish = pull.write_atomic
+        unrelated = self.corpus / "unmanaged.txt"
+        unrelated.write_text("leave in place", encoding="utf-8")
 
         def interrupt(path, data):
             publish(path, data)
-            raise KeyboardInterrupt
+            if Path(path).name == "manifest.json":
+                raise KeyboardInterrupt
 
         with patch.object(pull, "write_atomic", side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -147,6 +172,13 @@ class PullTests(unittest.TestCase):
         current = self.manifest()["note"]
         path = self.corpus / current["text_file"]
         self.assertEqual(path.read_bytes(), b"new text")
+        self.assertTrue((self.corpus / "note.txt").exists())
         self.assertEqual(self.run_pull(result=("error-http-503", None)), 0)
         self.assertEqual((self.corpus / self.manifest()["note"]["text_file"]).read_bytes(),
                          b"new text")
+        self.assertFalse((self.corpus / "note.txt").exists())
+        self.assertEqual(self.run_pull(files=[]), 0)
+        self.assertEqual(self.run_pull(files=[]), 0)
+        self.assertEqual(self.manifest(), {})
+        self.assertFalse((self.corpus / "note.txt").exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "leave in place")
