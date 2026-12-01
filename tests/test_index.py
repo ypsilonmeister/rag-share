@@ -119,6 +119,7 @@ class IndexTests(unittest.TestCase):
                 "webViewLink": "old-link", "stale": True}
         self.write({"note": meta}, {"note.txt": "unchanged"})
         self.index.maybe_reload()
+        self.assertTrue(self.index.search("unchanged", 1)[0]["stale"])
         self.embedding.reset_mock()
         new_meta = dict(meta, name="新しい名前", webViewLink="new-link", stale=False)
         self.write({"note": new_meta})
@@ -131,6 +132,7 @@ class IndexTests(unittest.TestCase):
         hit = self.index.search("新しい名前", 1)[0]
         self.assertEqual(hit["title"], "新しい名前")
         self.assertEqual(hit["webViewLink"], "new-link")
+        self.assertFalse(hit["stale"])
 
     def test_changed_text_path_is_loaded_even_with_same_version(self):
         self.write({"note": {"text_file": "note.txt", "modifiedTime": "1"}},

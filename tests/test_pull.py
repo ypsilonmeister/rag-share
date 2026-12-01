@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import requests
 import pull
@@ -49,7 +49,7 @@ class PullTests(unittest.TestCase):
             return pull.main()
 
     def test_transient_failure_retains_old_version_and_recovers(self):
-        self.assertEqual(self.run_pull(result=("error-http-503", None)), 1)
+        self.assertEqual(self.run_pull(result=("error-transient-http-503", None)), 1)
         retained = self.manifest()["note"]
         self.assertEqual(retained["modifiedTime"], "1")
         self.assertEqual(retained["name"], "old")
@@ -64,6 +64,53 @@ class PullTests(unittest.TestCase):
         self.assertEqual(self.run_pull(error=requests.Timeout()), 1)
         self.assertTrue(self.manifest()["note"]["stale"])
 
+    def run_download(self, *responses):
+        with patch.object(pull, "get_access_token", return_value="test"), \
+             patch.object(pull, "list_children", return_value=[self.current]), \
+             patch.object(pull.requests, "get", side_effect=responses) as get, \
+             patch.object(pull.time, "sleep") as sleep:
+            return pull.main(), get.call_count, sleep.call_args_list
+
+    def response(self, status, reason=None):
+        response = requests.Response()
+        response.status_code = status
+        response._content = (b"new text" if reason is None else json.dumps(
+            {"error": {"errors": [{"reason": reason}]}}).encode())
+        return response
+
+    def test_rate_limited_download_recovers_with_backoff(self):
+        self.assertEqual(self.run_download(
+            self.response(403, "rateLimitExceeded"), requests.Timeout(),
+            self.response(503), self.response(200)),
+            (0, 4, [call(1), call(2), call(4)]))
+        self.assertNotIn("stale", self.manifest()["note"])
+        self.assertEqual((self.corpus / "note.txt").read_text(), "new text")
+
+    def test_rate_limit_exhaustion_retains_stale_copy(self):
+        response = self.response(403, "userRateLimitExceeded")
+        self.assertEqual(self.run_download(response, response, response, response),
+                         (1, 4, [call(1), call(2), call(4)]))
+        self.assertEqual(self.manifest()["note"],
+                         dict(self.old, stale=True, sync_error="error-transient-http-403"))
+
+    def test_permanent_download_failure_is_reported_without_retry(self):
+        for response in (
+            self.response(403, "insufficientFilePermissions"),
+            self.response(403, "dailyLimitExceeded"),
+            self.response(403),
+            self.response(404, "notFound"),
+        ):
+            with self.subTest(status=response.status_code, body=response.content):
+                self.write_manifest({"note": self.old})
+                self.assertEqual(self.run_download(response), (1, 1, []))
+                self.assertNotIn("note", self.manifest())
+
+    def test_unlisted_cached_copy_requires_successful_refetch(self):
+        self.assertEqual(self.run_download(self.response(404)), (1, 1, []))
+        self.current["modifiedTime"] = self.old["modifiedTime"]
+        self.assertEqual(self.run_download(self.response(200)), (0, 1, []))
+        self.assertEqual((self.corpus / "note.txt").read_text(), "new text")
+
     def test_unsupported_format_does_not_retain_stale_copy(self):
         self.assertEqual(self.run_pull(result=("skip-mime", None)), 0)
         self.assertNotIn("note", self.manifest())
@@ -75,7 +122,7 @@ class PullTests(unittest.TestCase):
 
     def test_failed_new_file_has_no_fake_manifest_entry(self):
         self.assertEqual(self.run_pull(files=[dict(self.current, id="new")],
-                                       result=("error-http-429", None)), 1)
+                                       result=("error-transient-http-429", None)), 1)
         self.assertNotIn("new", self.manifest())
 
     def test_verified_empty_folder_removes_last_memory(self):
