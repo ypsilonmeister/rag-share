@@ -34,6 +34,11 @@ FOLDER_ID = os.environ.get("RAG_SHARE_FOLDER_ID", "")
 MAX_SIZE = 5 * 1024 * 1024  # skip files larger than 5 MB (same as v1)
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3"
+RETRY_DELAYS = (1, 2, 4)
+RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+TRANSIENT_REQUEST_ERRORS = (
+    requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+)
 
 EXPORT_MAP = {
     "application/vnd.google-apps.document": "text/plain",
@@ -79,9 +84,34 @@ def get_access_token(key: dict) -> str:
     return r.json()["access_token"]
 
 
+def retryable_response(response: requests.Response) -> bool:
+    if response.status_code in {408, 429, 500, 502, 503, 504}:
+        return True
+    if response.status_code != 403:
+        return False
+    try:
+        reasons = {error["reason"] for error in response.json()["error"]["errors"]}
+    except (ValueError, KeyError, TypeError):
+        return False
+    return bool(reasons) and reasons <= RATE_LIMIT_REASONS
+
+
 def api_get(token: str, url: str, **kw) -> requests.Response:
-    return requests.get(url, headers={"Authorization": f"Bearer {token}"},
-                        timeout=60, **kw)
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        exhausted = attempt == len(RETRY_DELAYS)
+        try:
+            response = requests.get(
+                url, headers={"Authorization": f"Bearer {token}"},
+                timeout=60, **kw)
+        except requests.exceptions.SSLError:
+            raise
+        except TRANSIENT_REQUEST_ERRORS:
+            if exhausted:
+                raise
+        else:
+            if exhausted or not retryable_response(response):
+                return response
+        time.sleep(RETRY_DELAYS[attempt])
 
 
 def list_children(token: str, folder_id: str) -> list:
@@ -134,7 +164,8 @@ def extract(token: str, f: dict) -> tuple:
     else:
         return "skip-mime", None
     if r.status_code != 200:
-        return f"error-http-{r.status_code}", None
+        kind = "transient" if retryable_response(r) else "permanent"
+        return f"error-{kind}-http-{r.status_code}", None
     raw = r.content
     try:
         raw.decode("utf-8")
@@ -194,26 +225,29 @@ def main() -> int:
             print(f"skip-too-large: {f['name']} ({size} bytes)")
             continue
         dest = os.path.join(CORPUS, fid + ".txt")
+        old = previous_manifest.get(fid)
         changed = (state.get(fid) != f["modifiedTime"]
+                   or not old or old.get("stale")
                    or not os.path.exists(dest)
                    or os.path.getsize(dest) == 0)
         if changed:
             try:
                 res, raw = extract(token, f)
+            except requests.exceptions.SSLError:
+                res, raw = "error-permanent-request", None
+            except TRANSIENT_REQUEST_ERRORS:
+                res, raw = "error-transient-request", None
             except requests.RequestException:
-                res, raw = "error-request", None
+                res, raw = "error-permanent-request", None
             if res != "ok":
                 skipped += 1
                 print(f"{res}: {f['name']}")
-                retryable = (res == "error-request" or res in
-                             {"error-http-408", "error-http-429"}
-                             or res.startswith("error-http-5"))
-                if retryable:
+                if res.startswith("error-"):
                     failed += 1
-                    old = previous_manifest.get(fid)
-                    if old and os.path.exists(dest) and os.path.getsize(dest):
-                        manifest[fid] = dict(old, stale=True, sync_error=res)
-                        print(f"stale-retained: {f['name']}")
+                if (res.startswith("error-transient-") and old
+                        and os.path.exists(dest) and os.path.getsize(dest)):
+                    manifest[fid] = dict(old, stale=True, sync_error=res)
+                    print(f"stale-retained: {f['name']}")
                 continue
             write_atomic(dest, raw)
             if fid in state:
