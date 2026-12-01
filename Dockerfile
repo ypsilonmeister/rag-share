@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py pull.py ./
+COPY server.py pull.py monitor.py ./
 
 # All runtime state (corpus/, tokens, model cache, logs) lives in /data,
 # which is meant to be a volume. The code itself stays in the image.

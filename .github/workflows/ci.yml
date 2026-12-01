@@ -45,6 +45,6 @@ jobs:
       - name: Check dependency consistency
         run: python -m pip check
       - name: Check Python syntax
-        run: python -m compileall -q server.py pull.py tests
+        run: python -m compileall -q server.py pull.py monitor.py tests
       - name: Run regression and real SDK smoke tests
         run: python -m unittest discover -s tests -v

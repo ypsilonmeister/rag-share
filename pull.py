@@ -16,10 +16,12 @@ State: pull-state.json in the data directory (fileId -> modifiedTime).
 Exit codes: 0 ok, 2 setup incomplete (key/folder ID missing), 1 error.
 """
 import base64
+import hashlib
 import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
@@ -184,6 +186,7 @@ def main() -> int:
         verify_folder_access(token, FOLDER_ID)
     manifest = {}
     added = updated = skipped = failed = 0
+    acquisition_errors = 0
     seen = set()
     for f in files:
         fid = f["id"]
@@ -205,6 +208,8 @@ def main() -> int:
             if res != "ok":
                 skipped += 1
                 print(f"{res}: {f['name']}")
+                if res.startswith("error-"):
+                    acquisition_errors += 1
                 retryable = (res == "error-request" or res in
                              {"error-http-408", "error-http-429"}
                              or res.startswith("error-http-5"))
@@ -234,10 +239,19 @@ def main() -> int:
                 os.remove(p)
             del state[fid]
             print(f"removed: {fid}")
-    write_atomic(manifest_path,
-                 json.dumps(manifest, ensure_ascii=False, indent=1).encode())
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=1).encode()
+    write_atomic(manifest_path, manifest_bytes)
     write_atomic(STATE_PATH,
                  json.dumps(state, ensure_ascii=False, indent=1).encode())
+    if acquisition_errors == 0:
+        success = {
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        }
+        write_atomic(os.path.join(CORPUS, "last-success.json"),
+                     json.dumps(success, indent=1).encode())
+        print(f"PULL COMPLETE at={success['completed_at']} "
+              f"manifest_sha256={success['manifest_sha256']}")
     print(f"PULL DONE files={len(manifest)} added={added} updated={updated} "
           f"skipped={skipped} failed={failed}")
     return 1 if failed else 0

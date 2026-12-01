@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -93,3 +94,37 @@ class PullTests(unittest.TestCase):
                     self.run_pull(files=[], **changes)
                 self.assertEqual(self.manifest(), {"note": self.old})
                 self.assertEqual((self.corpus / "note.txt").read_text(), "old text")
+
+    def test_complete_pull_marker_survives_partial_runs_and_advances_on_recovery(self):
+        marker = self.corpus / "last-success.json"
+        self.assertEqual(self.run_pull(result=("error-http-403", None)), 0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.run_pull(), 0)
+        first = marker.read_bytes()
+
+        def generation():
+            return sha256((self.corpus / "manifest.json").read_bytes()).hexdigest()
+
+        self.assertEqual(json.loads(first)["manifest_sha256"], generation())
+        self.current["modifiedTime"] = "3"
+        for status, code in ((503, 1), (404, 0)):
+            with self.subTest(status=status):
+                self.assertEqual(self.run_pull(result=(f"error-http-{status}", None)), code)
+                self.assertEqual(marker.read_bytes(), first)
+                self.assertNotEqual(json.loads(first)["manifest_sha256"], generation())
+        self.assertEqual(self.run_pull(), 0)
+        self.assertNotEqual(marker.read_bytes(), first)
+        self.assertEqual(json.loads(marker.read_bytes())["manifest_sha256"], generation())
+
+    def test_state_write_failure_does_not_record_complete_pull(self):
+        real_write = pull.write_atomic
+
+        def write(path, data):
+            if path == pull.STATE_PATH:
+                raise OSError("mock write failure")
+            real_write(path, data)
+
+        with patch.object(pull, "write_atomic", side_effect=write):
+            with self.assertRaises(OSError):
+                self.run_pull()
+        self.assertFalse((self.corpus / "last-success.json").exists())
