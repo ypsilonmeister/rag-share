@@ -35,6 +35,11 @@ FOLDER_ID = os.environ.get("RAG_SHARE_FOLDER_ID", "")
 MAX_SIZE = 5 * 1024 * 1024  # skip files larger than 5 MB (same as v1)
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3"
+RETRY_DELAYS = (1, 2, 4)
+RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+TRANSIENT_REQUEST_ERRORS = (
+    requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+)
 
 EXPORT_MAP = {
     "application/vnd.google-apps.document": "text/plain",
@@ -80,9 +85,34 @@ def get_access_token(key: dict) -> str:
     return r.json()["access_token"]
 
 
+def retryable_response(response: requests.Response) -> bool:
+    if response.status_code in {408, 429, 500, 502, 503, 504}:
+        return True
+    if response.status_code != 403:
+        return False
+    try:
+        reasons = {error["reason"] for error in response.json()["error"]["errors"]}
+    except (ValueError, KeyError, TypeError):
+        return False
+    return bool(reasons) and reasons <= RATE_LIMIT_REASONS
+
+
 def api_get(token: str, url: str, **kw) -> requests.Response:
-    return requests.get(url, headers={"Authorization": f"Bearer {token}"},
-                        timeout=60, **kw)
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        exhausted = attempt == len(RETRY_DELAYS)
+        try:
+            response = requests.get(
+                url, headers={"Authorization": f"Bearer {token}"},
+                timeout=60, **kw)
+        except requests.exceptions.SSLError:
+            raise
+        except TRANSIENT_REQUEST_ERRORS:
+            if exhausted:
+                raise
+        else:
+            if exhausted or not retryable_response(response):
+                return response
+        time.sleep(RETRY_DELAYS[attempt])
 
 
 def list_children(token: str, folder_id: str) -> list:
@@ -135,7 +165,8 @@ def extract(token: str, f: dict) -> tuple:
     else:
         return "skip-mime", None
     if r.status_code != 200:
-        return f"error-http-{r.status_code}", None
+        kind = "transient" if retryable_response(r) else "permanent"
+        return f"error-{kind}-http-{r.status_code}", None
     raw = r.content
     try:
         raw.decode("utf-8")
@@ -224,21 +255,23 @@ def pull_locked() -> int:
         reusable = source is not None and source.is_file() and source.stat().st_size > 0
         text_file = f"{generation}/{fid}.txt"
         dest = Path(CORPUS, text_file)
-        changed = not reusable or old.get("modifiedTime") != f["modifiedTime"]
+        changed = (not reusable or old.get("stale")
+                   or old.get("modifiedTime") != f["modifiedTime"])
         if changed:
             try:
                 res, raw = extract(token, f)
+            except requests.exceptions.SSLError:
+                res, raw = "error-permanent-request", None
+            except TRANSIENT_REQUEST_ERRORS:
+                res, raw = "error-transient-request", None
             except requests.RequestException:
-                res, raw = "error-request", None
+                res, raw = "error-permanent-request", None
             if res != "ok":
                 skipped += 1
                 print(f"{res}: {f['name']}")
-                retryable = (res == "error-request" or res in
-                             {"error-http-408", "error-http-429"}
-                             or res.startswith("error-http-5"))
-                if retryable:
+                if res.startswith("error-"):
                     failed += 1
-                    if reusable:
+                    if reusable and res.startswith("error-transient-"):
                         shutil.copyfile(source, dest)
                         manifest[fid] = dict(old, text_file=text_file,
                                              stale=True, sync_error=res)

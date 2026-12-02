@@ -957,6 +957,7 @@ class Index:
                 "modifiedTime": meta.get("modifiedTime", ""),
                 "webViewLink": meta.get("webViewLink", ""),
                 "snippet": " ".join(text.split())[:200],
+                "stale": bool(meta.get("stale", False)),
                 **record_context(fid, files),
             })
             if len(hits) >= k:
@@ -1009,7 +1010,7 @@ async def memory_search(query: str, k: int = 5) -> str:
     shared by several AI assistants) with hybrid semantic + keyword
     ranking. Returns a JSON text
     result: {query, hits: [{score, title, fileId, modifiedTime,
-    webViewLink, snippet}]}. Read-only; this server never writes."""
+    webViewLink, snippet, stale}]}. Read-only; this server never writes."""
     k = max(1, min(int(k or 5), 20))
     hits = await asyncio.to_thread(INDEX.search, query, k)
     access_log(caller_label.get(), "memory_search", query, len(hits))
