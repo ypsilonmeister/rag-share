@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from urllib.parse import urlsplit
 
 import requests
@@ -16,14 +17,22 @@ import requests
 def check_freshness(corpus, max_age_minutes):
     if not math.isfinite(max_age_minutes) or max_age_minutes <= 0:
         raise ValueError("freshness threshold must be finite and positive")
-    from filelock import FileLock, Timeout
+    from pull import lock_pull
 
-    try:
-        with FileLock(corpus / ".pull.lock", timeout=300):
-            marker = json.loads((corpus / "last-success.json").read_bytes())
-            manifest = (corpus / "manifest.json").read_bytes()
-    except Timeout as error:
-        raise ValueError("timed out waiting for the pull lock") from error
+    deadline = time.monotonic() + 300
+    with (corpus / ".pull.lock").open("a+b") as lock:
+        lock.seek(0)
+        while True:
+            try:
+                lock_pull(lock)
+                break
+            except OSError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("timed out waiting for the pull lock") from error
+                time.sleep(min(0.05, remaining))
+        marker = json.loads((corpus / "last-success.json").read_bytes())
+        manifest = (corpus / "manifest.json").read_bytes()
 
     completed = datetime.fromisoformat(marker["completed_at"])
     if completed.tzinfo is None:

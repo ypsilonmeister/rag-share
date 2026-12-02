@@ -3,7 +3,7 @@
 
 The corpus is a text snapshot of one Google Drive folder (a folder that
 several AI assistants share as long-term memory), kept in ./corpus as
-manifest.json + <driveFileId>.txt by pull.py, or by any sync that
+manifest.json + its referenced text files by pull.py, or by any sync that
 produces the same layout. This server only ever reads: new memories are
 written by each AI directly into the Drive folder through its own Drive
 access, and arrive here via the pull.
@@ -827,7 +827,8 @@ def bm25_scores(query, docs):
 class Index:
     def __init__(self):
         self.lock = threading.Lock()
-        self.manifest_mtime = None
+        self.reload_lock = threading.Lock()
+        self.manifest_version = None
         self.files = {}    # fileId -> {modifiedTime, meta, chunks, embs}
         self.model = None
         self.chunks = []   # [(fileId, chunk_text)]
@@ -847,67 +848,59 @@ class Index:
         return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12)
 
     def maybe_reload(self):
-        try:
-            mtime = os.path.getmtime(MANIFEST_PATH)
-        except OSError:
-            return
-        if self.manifest_mtime is not None and mtime == self.manifest_mtime:
+        if not self.reload_lock.acquire(blocking=False):
             return
         try:
-            with open(MANIFEST_PATH, encoding="utf-8") as fh:
-                manifest = json.load(fh)
-        except (OSError, ValueError):
+            self._reload()
+        except Exception as exc:
+            log(f"index reload failed: {exc}")
+        finally:
+            self.reload_lock.release()
+
+    def _reload(self):
+        try:
+            stat = os.stat(MANIFEST_PATH)
+        except FileNotFoundError:
+            return
+        version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if version == self.manifest_version:
+            return
+        with open(MANIFEST_PATH, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+
+        files = {}
+        chunks, docs, mats = [], [], []
+        for fid, meta in manifest.items():
+            path = os.path.join(CORPUS_DIR, meta["text_file"])
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+
+            cur = self.files.get(fid)
+            if cur and cur["text"] == text:
+                entry = dict(cur, meta=meta)
+            else:
+                parts = chunk_text(text)
+                embs = (self._embed(parts) if parts
+                        else np.zeros((0, 768), dtype=np.float32))
+                entry = {"meta": meta, "chunks": parts, "embs": embs,
+                         "text": text, "record": memory_metadata(text)}
+                log(f"indexed {meta.get('name')} ({len(parts)} chunks)")
+            files[fid] = entry
+            title = meta.get("name", fid)
+            for part in entry["chunks"]:
+                chunks.append((fid, part))
+                docs.append(title + "\n" + part)
+            if entry["chunks"]:
+                mats.append(entry["embs"])
+        emb = np.vstack(mats) if mats else np.zeros((0, 768), dtype=np.float32)
+
+        # If a pull published during the build, retry from the live manifest.
+        stat = os.stat(MANIFEST_PATH)
+        if version != (stat.st_ino, stat.st_mtime_ns, stat.st_size):
             return
         with self.lock:
-            changed = False
-            complete = True
-            for fid in list(self.files):
-                if fid not in manifest:
-                    del self.files[fid]
-                    changed = True
-            for fid, meta in manifest.items():
-                cur = self.files.get(fid)
-                if (cur and cur["modifiedTime"] == meta.get("modifiedTime")
-                        and cur["meta"].get("text_file") == meta.get("text_file")):
-                    if cur["meta"] != meta:
-                        self.files[fid] = dict(cur, meta=dict(meta))
-                        changed = True
-                    continue
-                path = os.path.join(CORPUS_DIR, meta.get("text_file", ""))
-                try:
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        text = fh.read()
-                except OSError:
-                    complete = False
-                    continue
-                chunks = chunk_text(text)
-                embs = (self._embed(chunks) if chunks
-                        else np.zeros((0, 768), dtype=np.float32))
-                self.files[fid] = {"modifiedTime": meta.get("modifiedTime"),
-                                   "meta": meta, "chunks": chunks,
-                                    "embs": embs, "text": text,
-                                    "record": memory_metadata(text)}
-                changed = True
-                log(f"indexed {meta.get('name')} ({len(chunks)} chunks)")
-            if changed:
-                self._rebuild()
-            # Leave this manifest pending until all referenced texts were read.
-            # Existing entries remain usable while a missing update is retried.
-            if complete:
-                self.manifest_mtime = mtime
-
-    def _rebuild(self):
-        chunks, docs, mats = [], [], []
-        for fid, entry in self.files.items():
-            title = entry["meta"].get("name", fid)
-            for ch in entry["chunks"]:
-                chunks.append((fid, ch))
-                docs.append(title + "\n" + ch)
-            if len(entry["chunks"]):
-                mats.append(entry["embs"])
-        self.chunks, self.docs = chunks, docs
-        self.emb = (np.vstack(mats) if mats
-                    else np.zeros((0, 768), dtype=np.float32))
+            self.files, self.chunks, self.docs, self.emb = files, chunks, docs, emb
+            self.manifest_version = version
 
     def read(self, file_id, offset=0, limit=4000):
         """Read an indexed snapshot only, never a caller-supplied path."""
@@ -964,6 +957,7 @@ class Index:
                 "modifiedTime": meta.get("modifiedTime", ""),
                 "webViewLink": meta.get("webViewLink", ""),
                 "snippet": " ".join(text.split())[:200],
+                "stale": bool(meta.get("stale", False)),
                 **record_context(fid, files),
             })
             if len(hits) >= k:
@@ -1016,7 +1010,7 @@ async def memory_search(query: str, k: int = 5) -> str:
     shared by several AI assistants) with hybrid semantic + keyword
     ranking. Returns a JSON text
     result: {query, hits: [{score, title, fileId, modifiedTime,
-    webViewLink, snippet}]}. Read-only; this server never writes."""
+    webViewLink, snippet, stale}]}. Read-only; this server never writes."""
     k = max(1, min(int(k or 5), 20))
     hits = await asyncio.to_thread(INDEX.search, query, k)
     access_log(caller_label.get(), "memory_search", query, len(hits))

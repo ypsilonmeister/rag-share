@@ -24,7 +24,7 @@ journalctl --user -u rag-share.service -g 'indexed|watcher reload failed' --utc
 
 ## 取り込み鮮度
 
-`pull.py` は取得エラーがなく、manifest と pull state の両方の書き込みが終わった時点で、`corpus/last-success.json` に UTC 時刻と manifest の SHA-256 を原子的に記録する。同じ値が `PULL COMPLETE` に出る。仕様上のスキップ（サイズ超過、非対応形式、空など）は許容する。403・404 等でも現行の終了コードが 0 になる場合があるが、成功記録は進まない。配備前の `PULL DONE` やファイル更新時刻だけから過去の完全成功時刻を確定することはできない。
+`pull.py` は取得エラーがなく、世代の manifest 公開処理が完了した時点で、`corpus/last-success.json` に UTC 時刻と manifest の SHA-256 を原子的に記録する。同じ値が `PULL COMPLETE` に出る。仕様上のスキップ（サイズ超過、非対応形式、空など）は許容する。403・404 などの取得エラー時は終了コードが 1 になり、成功記録は進まない。配備前の `PULL DONE` やファイル更新時刻だけから過去の完全成功時刻を確定することはできない。
 
 同じ `RAG_SHARE_DIR` を指定して `python monitor.py freshness` を実行する。成功記録がない、時刻が未来または既定の 90 分を超過した、現在の manifest ハッシュが記録と異なる場合に終了コード 1 を返す。90 分は既定の pull 間隔 30 分を前提とした初期値で、周期と処理時間に合わせて `--max-age-minutes` を調整できる。manifest が変わらない部分失敗では、前回の成功時刻からの経過で検知する。
 

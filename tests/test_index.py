@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -31,9 +32,9 @@ class IndexTests(unittest.TestCase):
     def write(self, manifest, texts=None):
         for filename, text in (texts or {}).items():
             (self.root / filename).write_text(text, encoding="utf-8")
-        (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        # Avoid depending on filesystem timestamp granularity in fixtures.
-        self.index.manifest_mtime = None
+        staged = self.root / "manifest.tmp"
+        staged.write_text(json.dumps(manifest), encoding="utf-8")
+        staged.replace(self.root / "manifest.json")
 
     def test_read_all_pages_including_match_after_snippet(self):
         text = "前半" * 500 + "検索対象の重要な規約" + "後半" * 2000
@@ -119,6 +120,7 @@ class IndexTests(unittest.TestCase):
                 "webViewLink": "old-link", "stale": True}
         self.write({"note": meta}, {"note.txt": "unchanged"})
         self.index.maybe_reload()
+        self.assertTrue(self.index.search("unchanged", 1)[0]["stale"])
         self.embedding.reset_mock()
         new_meta = dict(meta, name="新しい名前", webViewLink="new-link", stale=False)
         self.write({"note": new_meta})
@@ -131,6 +133,7 @@ class IndexTests(unittest.TestCase):
         hit = self.index.search("新しい名前", 1)[0]
         self.assertEqual(hit["title"], "新しい名前")
         self.assertEqual(hit["webViewLink"], "new-link")
+        self.assertFalse(hit["stale"])
 
     def test_changed_text_path_is_loaded_even_with_same_version(self):
         self.write({"note": {"text_file": "note.txt", "modifiedTime": "1"}},
@@ -139,3 +142,42 @@ class IndexTests(unittest.TestCase):
         self.write({"note": {"text_file": "new.txt", "modifiedTime": "1"}},
                    {"new.txt": "new"})
         self.assertEqual(self.index.read("note")["text"], "new")
+
+    def test_embedding_failure_keeps_entire_previous_index(self):
+        self.write({"old": {"text_file": "old.txt"}}, {"old.txt": "old text"})
+        self.index.maybe_reload()
+        self.write({"new": {"text_file": "new.txt"}}, {"new.txt": "new text"})
+        with patch.object(self.index, "_embed", side_effect=RuntimeError("failed")):
+            self.assertEqual(self.index.read("old")["text"], "old text")
+            with self.assertRaises(ValueError):
+                self.index.read("new")
+        self.assertEqual(self.index.read("new")["text"], "new text")
+        self.assertEqual([hit["fileId"] for hit in self.index.search("new", 5)], ["new"])
+
+    def test_search_and_read_use_old_index_during_build(self):
+        self.write({"old": {"text_file": "old.txt"}}, {"old.txt": "old text"})
+        self.index.maybe_reload()
+        self.write({"new": {"text_file": "new.txt"}}, {"new.txt": "new text"})
+        started, resume = threading.Event(), threading.Event()
+
+        def embed(texts):
+            if texts == ["new text"]:
+                started.set()
+                if not resume.wait(timeout=5):
+                    raise TimeoutError("test did not release the builder")
+            return self.vectors(texts)
+
+        self.embedding.side_effect = embed
+        build = threading.Thread(target=self.index.maybe_reload)
+        build.start()
+        try:
+            self.assertTrue(started.wait(timeout=5))
+            self.assertEqual(self.index.read("old")["text"], "old text")
+            self.assertEqual([hit["fileId"] for hit in self.index.search("old", 5)], ["old"])
+            self.assertFalse(resume.is_set())
+        finally:
+            resume.set()
+            build.join(timeout=5)
+        self.assertFalse(build.is_alive())
+        self.assertIn("new", self.index.files)
+        self.assertEqual(self.index.read("new")["text"], "new text")
