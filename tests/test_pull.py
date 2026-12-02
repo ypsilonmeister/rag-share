@@ -1,11 +1,16 @@
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
+import numpy as np
 import requests
 import pull
+import server
 
 
 class PullTests(unittest.TestCase):
@@ -18,7 +23,7 @@ class PullTests(unittest.TestCase):
         self.key = self.root / "key.json"
         self.key.write_text("{}")
         overrides = dict(CORPUS=str(self.corpus), KEY_PATH=str(self.key),
-                         STATE_PATH=str(self.root / "state.json"), FOLDER_ID="folder")
+                         FOLDER_ID="folder")
         paths = patch.multiple(pull, **overrides)
         paths.start()
         self.addCleanup(paths.stop)
@@ -27,7 +32,6 @@ class PullTests(unittest.TestCase):
         self.current = dict(self.old, id="note", name="new", modifiedTime="2")
         (self.corpus / "note.txt").write_text("old text", encoding="utf-8")
         self.write_manifest({"note": self.old})
-        Path(pull.STATE_PATH).write_text(json.dumps({"note": "1"}))
 
     def write_manifest(self, manifest):
         (self.corpus / "manifest.json").write_text(json.dumps(manifest))
@@ -54,11 +58,13 @@ class PullTests(unittest.TestCase):
         self.assertEqual(retained["modifiedTime"], "1")
         self.assertEqual(retained["name"], "old")
         self.assertTrue(retained["stale"])
-        self.assertEqual((self.corpus / "note.txt").read_text(), "old text")
-        self.assertEqual(json.loads(Path(pull.STATE_PATH).read_text())["note"], "1")
+        self.assertEqual((self.corpus / retained["text_file"]).read_text(), "old text")
+        self.current["modifiedTime"] = retained["modifiedTime"]
         self.assertEqual(self.run_pull(), 0)
-        self.assertNotIn("stale", self.manifest()["note"])
-        self.assertEqual(self.manifest()["note"]["modifiedTime"], "2")
+        recovered = self.manifest()["note"]
+        self.assertNotIn("stale", recovered)
+        self.assertEqual(recovered["modifiedTime"], retained["modifiedTime"])
+        self.assertEqual((self.corpus / recovered["text_file"]).read_text(), "new text")
 
     def test_timeout_retains_previous_copy(self):
         self.assertEqual(self.run_pull(error=requests.Timeout()), 1)
@@ -84,14 +90,20 @@ class PullTests(unittest.TestCase):
             self.response(503), self.response(200)),
             (0, 4, [call(1), call(2), call(4)]))
         self.assertNotIn("stale", self.manifest()["note"])
-        self.assertEqual((self.corpus / "note.txt").read_text(), "new text")
+        self.assertEqual((self.corpus / self.manifest()["note"]["text_file"]).read_text(),
+                         "new text")
 
     def test_rate_limit_exhaustion_retains_stale_copy(self):
         response = self.response(403, "userRateLimitExceeded")
         self.assertEqual(self.run_download(response, response, response, response),
                          (1, 4, [call(1), call(2), call(4)]))
-        self.assertEqual(self.manifest()["note"],
-                         dict(self.old, stale=True, sync_error="error-transient-http-403"))
+        retained = self.manifest()["note"]
+        text_file = retained["text_file"]
+        self.assertEqual(Path(text_file).name, "note.txt")
+        self.assertTrue(Path(text_file).parent.name.startswith("generation-"))
+        self.assertEqual((self.corpus / text_file).read_text(), "old text")
+        self.assertEqual(retained, dict(self.old, text_file=text_file, stale=True,
+                                        sync_error="error-transient-http-403"))
 
     def test_permanent_download_failure_is_reported_without_retry(self):
         for response in (
@@ -109,7 +121,8 @@ class PullTests(unittest.TestCase):
         self.assertEqual(self.run_download(self.response(404)), (1, 1, []))
         self.current["modifiedTime"] = self.old["modifiedTime"]
         self.assertEqual(self.run_download(self.response(200)), (0, 1, []))
-        self.assertEqual((self.corpus / "note.txt").read_text(), "new text")
+        self.assertEqual((self.corpus / self.manifest()["note"]["text_file"]).read_text(),
+                         "new text")
 
     def test_unsupported_format_does_not_retain_stale_copy(self):
         self.assertEqual(self.run_pull(result=("skip-mime", None)), 0)
@@ -119,6 +132,7 @@ class PullTests(unittest.TestCase):
         self.assertEqual(self.run_pull(files=[dict(self.current, id="another")]), 0)
         self.assertNotIn("note", self.manifest())
         self.assertFalse((self.corpus / "note.txt").exists())
+        self.assertFalse(any(self.corpus.glob("generation-*/note.txt")))
 
     def test_failed_new_file_has_no_fake_manifest_entry(self):
         self.assertEqual(self.run_pull(files=[dict(self.current, id="new")],
@@ -128,8 +142,8 @@ class PullTests(unittest.TestCase):
     def test_verified_empty_folder_removes_last_memory(self):
         self.assertEqual(self.run_pull(files=[]), 0)
         self.assertEqual(self.manifest(), {})
-        self.assertEqual(json.loads(Path(pull.STATE_PATH).read_text()), {})
         self.assertFalse((self.corpus / "note.txt").exists())
+        self.assertFalse(any(self.corpus.glob("generation-*/note.txt")))
 
     def test_unverified_empty_folder_preserves_corpus(self):
         for changes in ({"folder_status": 403}, {"folder_status": 404},
@@ -140,3 +154,88 @@ class PullTests(unittest.TestCase):
                     self.run_pull(files=[], **changes)
                 self.assertEqual(self.manifest(), {"note": self.old})
                 self.assertEqual((self.corpus / "note.txt").read_text(), "old text")
+
+    def test_unchanged_pull_during_index_build_allows_switch(self):
+        self.assertEqual(self.run_pull(), 0)
+        manifest = self.manifest()
+        index = server.Index()
+
+        def embed(parts):
+            self.assertEqual(self.run_pull(), 0)
+            return np.ones((len(parts), 768), dtype=np.float32)
+
+        with patch.multiple(server, CORPUS_DIR=str(self.corpus),
+                            MANIFEST_PATH=str(self.corpus / "manifest.json")), \
+             patch.object(index, "_embed", side_effect=embed) as embedding:
+            for _ in range(3):
+                index.maybe_reload()
+
+        self.assertIn("note", index.files)
+        self.assertEqual(index.files["note"]["text"], "new text")
+        self.assertEqual(self.manifest(), manifest)
+        self.assertEqual(embedding.call_count, 1)
+
+    def test_interruption_before_manifest_replace_keeps_old_generation(self):
+        self.assertEqual(self.run_pull(), 0)
+        previous = self.manifest()
+        previous_path = self.corpus / previous["note"]["text_file"]
+        next_files = [dict(self.current, modifiedTime="3")]
+
+        def interrupt(path, data):
+            staged = json.loads(data)
+            self.assertEqual((self.corpus / staged["note"]["text_file"]).read_bytes(),
+                             b"next text")
+            self.assertEqual(self.manifest(), previous)
+            self.assertEqual(previous_path.read_bytes(), b"new text")
+            raise KeyboardInterrupt
+
+        with patch.object(pull, "write_atomic", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_pull(files=next_files, result=("ok", b"next text"))
+        self.assertEqual(self.manifest(), previous)
+        self.assertEqual(previous_path.read_bytes(), b"new text")
+        abandoned = set(self.corpus.glob("generation-*")) - {previous_path.parent}
+        self.assertEqual(len(abandoned), 1)
+        self.assertEqual(self.run_pull(files=next_files, result=("ok", b"next text")), 0)
+        self.assertTrue(all(not path.exists() for path in abandoned))
+        current = self.manifest()["note"]
+        self.assertEqual((self.corpus / current["text_file"]).read_bytes(), b"next text")
+
+    def test_pull_lock_excludes_second_process(self):
+        with (self.corpus / ".pull.lock").open("a+b") as lock:
+            pull.lock_pull(lock)
+            result = subprocess.run(
+                [sys.executable, pull.__file__],
+                env={**os.environ, "RAG_SHARE_DIR": str(self.root)},
+                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("pull lock unavailable", result.stderr)
+        self.assertEqual(self.manifest(), {"note": self.old})
+        self.assertEqual(self.run_pull(), 0)
+
+    def test_interruption_after_manifest_replace_keeps_new_generation(self):
+        publish = pull.write_atomic
+        unrelated = self.corpus / "unmanaged.txt"
+        unrelated.write_text("leave in place", encoding="utf-8")
+
+        def interrupt(path, data):
+            publish(path, data)
+            if Path(path).name == "manifest.json":
+                raise KeyboardInterrupt
+
+        with patch.object(pull, "write_atomic", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_pull()
+        current = self.manifest()["note"]
+        path = self.corpus / current["text_file"]
+        self.assertEqual(path.read_bytes(), b"new text")
+        self.assertTrue((self.corpus / "note.txt").exists())
+        self.assertEqual(self.run_pull(result=("error-http-503", None)), 0)
+        self.assertEqual((self.corpus / self.manifest()["note"]["text_file"]).read_bytes(),
+                         b"new text")
+        self.assertFalse((self.corpus / "note.txt").exists())
+        self.assertEqual(self.run_pull(files=[]), 0)
+        self.assertEqual(self.run_pull(files=[]), 0)
+        self.assertEqual(self.manifest(), {})
+        self.assertFalse((self.corpus / "note.txt").exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "leave in place")

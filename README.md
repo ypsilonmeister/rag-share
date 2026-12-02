@@ -23,8 +23,8 @@ IDs in the current index, never filesystem paths.
 
 ```
 Google Drive folder ── pull.py (service account, every ~30 min)
-        │                extracts text, writes corpus/<fileId>.txt
-        ▼                + corpus/manifest.json
+        │                stages a complete generation of text files
+        ▼                and atomically replaces corpus/manifest.json
    corpus/ ── server.py polls manifest.json every 60 s,
         │      re-chunks and re-embeds only changed files
         ▼
@@ -122,9 +122,13 @@ venv/bin/python pull.py     # prints "PULL DONE files=N ..."
 When a listing is empty, `pull.py` verifies that the folder itself is accessible
 and not trashed before clearing the corpus. An inaccessible folder preserves
 existing memories; an accessible empty folder removes the last deleted memory.
-Retryable download failures retain the last good version for the next pull.
-Run it on a
-timer (see `systemd/`) or from cron. If a Google Doc/Sheet/Slide is in
+Retryable download failures carry the last good version into the new
+generation as stale. One pull at a time can use the corpus directory. The
+server keeps serving its current index until every file in the next index is
+ready. Later pulls reclaim superseded generation directories and abandoned
+staging directories. The first pull can read the existing flat corpus, and
+the published manifest now provides the sync state.
+Run it on a timer (see `systemd/`) or from cron. If a Google Doc/Sheet/Slide is in
 the folder it is exported as text/CSV; plain-text-like files are
 downloaded; anything else (and files over 5 MB) is skipped.
 
@@ -198,7 +202,7 @@ metadata and `WWW-Authenticate` header point at the right place.
 Runtime files (all mode 0600 where they hold secrets, all git-ignored):
 `tokens.json`, `INITIAL_TOKEN.txt`, `oauth-clients.json`,
 `oauth-tokens.json`, `consent-passphrase.txt`, `sa-key.json`,
-`access.log`, `pull-state.json`, plus `corpus/` and `model-cache/`.
+`access.log`, plus `corpus/` and `model-cache/`.
 
 ## Security notes — read before exposing
 
