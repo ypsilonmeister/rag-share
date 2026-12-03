@@ -1,26 +1,45 @@
 # 配備・監視の運用記録
 
-## 2026-12-02 JST の確認結果
+## 2026-12-03 の確認結果
 
 | 記録項目 | 観測値 |
 | --- | --- |
-| 正式な配備ホスト・公開 HTTPS オリジン・稼働版 | 未特定 |
-| pull の最終・次回起動 | 未確認 |
-| 最終完全成功時刻（UTC）・manifest の SHA-256 | 未確認 |
-| 検索索引の反映時刻 | 未確認 |
+| 配備ホスト・配置先 | 自宅 Ubuntu（`ubuntu`、`ubuntu.tail55b020.ts.net`、`100.96.175.127`）。配置先は `/home/yuya/home-mcp/rag-share`（git 管理外） |
+| 公開 HTTPS オリジン | `https://ubuntu.tail55b020.ts.net`（Tailscale Funnel が `http://127.0.0.1:8790` へプロキシ） |
+| 検索サービス | ユーザーユニット `home-mcp-rag-share.service`（`venv/bin/python server.py`）。待受は `127.0.0.1:8790` と `100.96.175.127:8790`。2026-12-03 06:43:55 UTC 起動 |
+| 稼働中の pull.py | 2026-11-07 の旧版（8,877 bytes、SHA-256 `a564c8e8653788e03fced483e24d3c689106a71281fe06f48ee31f8796ecb74d`） |
+| `rag-share-pull.timer` | `/usr/bin/python3`、`OnCalendar=*:0/30`。最終起動は 2026-12-03 09:00:26 UTC、確認時の次回予定は同日 09:30:00 UTC |
+| `home-mcp-rag-share-pull.timer` | `venv/bin/python`、`OnUnitActiveSec=30min`。最終起動は 2026-12-03 09:05:10 UTC、確認時の次回予定は同日 09:35:10 UTC |
+| 最終完全成功時刻（UTC） | 未記録（旧版 pull.py のため。新版配備後の初回完全成功で記録する） |
+| `corpus/manifest.json` | 133 エントリ、SHA-256 `23c536db30a23b468dfacae9202533936e84aa956a0cd7752d9c010f7ab4ecba`（2026-12-03 09:05 UTC 時点） |
+| 検索索引の反映時刻 | 起動時の初回反映は 2026-12-03 06:47:33 UTC |
 
-調査先 `yuya-ubuntu-vm` ではシステム・ユーザーの双方で rag-share の稼働ユニットや pull の journal を確認できず、既定ポート 8790 の待受はなく、`tailscale funnel status` は `No serve config` だった。GitHub の Deployments と Environments にも記録がなく、統合 PR は本番配備を別工程としていた。確認結果は調査先とリポジトリの範囲に限る。 [Issue #27](https://github.com/ypsilonmeister/rag-share/issues/27) · [統合 PR #26](https://github.com/ypsilonmeister/rag-share/pull/26)
+2026-12-03 に実際の配備先である自宅 Ubuntu 上で確認した。公開 HTTPS 経路では `/.well-known/oauth-protected-resource` と `/.well-known/oauth-authorization-server` が HTTP 200、未認証の `POST /mcp` が Bearer チャレンジ付きの HTTP 401 を返した。両 pull タイマーの直近の実行ログは `PULL DONE files=133 added=0 updated=0 skipped=0 failed=0` だった。稼働中の旧版は `PULL DONE` のみ出力し、`corpus/last-success.json` の生成と `PULL COMPLETE` の出力には未対応。確認時点で本 PR の新版は未配備で、`corpus/last-success.json` は存在しなかった。
 
-配備先を確認できたら、ホストと TLS 終端、稼働プロセスの起動時刻と版、pull のスケジューラとデータディレクトリを照合して上表を更新する。systemd ユーザー配備の場合は以下の出力を確認する。システム配備の場合は `--user` を外す。
+配備先で稼働ユニットと直近の実行ログを確認する。
 
 ```sh
-systemctl --user show rag-share.service -p MainPID -p ExecMainStartTimestamp -p WorkingDirectory
-systemctl --user list-timers --all rag-share-pull.timer
-journalctl --user -u rag-share-pull.service -g 'PULL (COMPLETE|DONE)' --utc
-journalctl --user -u rag-share.service -g 'indexed|watcher reload failed' --utc
+systemctl --user show home-mcp-rag-share.service -p MainPID -p ExecMainStartTimestamp -p WorkingDirectory
+systemctl --user list-timers --all rag-share-pull.timer home-mcp-rag-share-pull.timer
+journalctl --user -u home-mcp-rag-share-pull.service -u rag-share-pull.service -g 'PULL (COMPLETE|DONE)' --utc
+journalctl --user -u home-mcp-rag-share.service -g 'indexed|watcher reload failed' --utc
 ```
 
-稼働版は稼働プロセスが読み込んだチェックアウトやコンテナのイメージと照合する。ログの索引更新時刻と外部 canary の成功時刻を記録する。canary 検索で確認できる範囲は、その文書が公開経路から検索できた時点まで。
+稼働版は配置ファイルのサイズと SHA-256 を照合する。ログの索引更新時刻と外部 canary の成功時刻を記録する。canary 検索で確認できる範囲は、その文書が公開経路から検索できた時点まで。
+
+## マージ後の配備工程
+
+配備担当との合意に基づき、以下は本 PR のマージ後に配備工程として実施する。
+
+1. 新版 `pull.py` を配備し、初回の完全成功で `corpus/last-success.json` が生成され、UTC 時刻と manifest の SHA-256 が `PULL COMPLETE` にも記録されることを実機で確認する（P1-b）。
+2. 鮮度監視タイマー `rag-share-freshness.timer` を実機に設置し、実行結果を確認する（P1-c）。
+3. GitHub Actions の Variables／Secrets を設定して公開監視を有効化し、Public MCP monitor を手動実行して、認証済み検索を含む監視の成功を確認する（P1-c）。
+
+これらの完了をもって Issue #27 の残件は解消する。
+
+**配備時の注意**
+
+同じ配置先に対して pull タイマーが 2 本有効になっている。配備時に `rag-share-pull.timer` を停止・無効化し、`venv/bin/python` を使う `home-mcp-rag-share-pull.timer` に一本化する。
 
 ## 取り込み鮮度
 
