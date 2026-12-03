@@ -1,14 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, call, patch
 
 import numpy as np
 import requests
+import monitor
 import pull
 import server
 
@@ -155,9 +159,73 @@ class PullTests(unittest.TestCase):
                 self.assertEqual(self.manifest(), {"note": self.old})
                 self.assertEqual((self.corpus / "note.txt").read_text(), "old text")
 
+    def test_complete_pull_marker_survives_partial_runs_and_advances_on_recovery(self):
+        marker = self.corpus / "last-success.json"
+        self.assertEqual(self.run_pull(result=("error-permanent-http-403", None)), 1)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.run_pull(), 0)
+        first = marker.read_bytes()
+
+        def generation():
+            return sha256((self.corpus / "manifest.json").read_bytes()).hexdigest()
+
+        self.assertEqual(json.loads(first)["manifest_sha256"], generation())
+        self.current["modifiedTime"] = "3"
+        for error in ("error-transient-http-503", "error-permanent-http-404"):
+            with self.subTest(error=error):
+                self.assertEqual(self.run_pull(result=(error, None)), 1)
+                self.assertEqual(marker.read_bytes(), first)
+                self.assertNotEqual(json.loads(first)["manifest_sha256"], generation())
+                with self.assertRaisesRegex(ValueError, "manifest differs"):
+                    monitor.check_freshness(self.corpus, 90)
+        self.assertEqual(self.run_pull(), 0)
+        self.assertNotEqual(marker.read_bytes(), first)
+        self.assertEqual(json.loads(marker.read_bytes())["manifest_sha256"], generation())
+
+    def test_freshness_waits_for_complete_update(self):
+        self.assertEqual(self.run_pull(), 0)
+        self.current["modifiedTime"] = "3"
+        real_write = pull.write_atomic
+        started = Event()
+
+        def check():
+            started.set()
+            monitor.check_freshness(self.corpus, 90)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            probe = None
+
+            def write(path, data):
+                nonlocal probe
+                real_write(path, data)
+                if Path(path).name == "manifest.json":
+                    probe = executor.submit(check)
+                    self.assertTrue(started.wait(timeout=5))
+                    with self.assertRaises(TimeoutError):
+                        probe.result(timeout=0.25)
+
+            with patch.object(pull, "write_atomic", side_effect=write):
+                self.assertEqual(self.run_pull(), 0)
+            probe.result(timeout=5)
+
+    def test_manifest_write_failure_does_not_record_complete_pull(self):
+        real_write = pull.write_atomic
+
+        def write(path, data):
+            if Path(path).name == "manifest.json":
+                raise OSError("mock write failure")
+            real_write(path, data)
+
+        with patch.object(pull, "write_atomic", side_effect=write):
+            with self.assertRaises(OSError):
+                self.run_pull()
+        self.assertFalse((self.corpus / "last-success.json").exists())
+
     def test_unchanged_pull_during_index_build_allows_switch(self):
         self.assertEqual(self.run_pull(), 0)
         manifest = self.manifest()
+        manifest_path = self.corpus / "manifest.json"
+        manifest_bytes = manifest_path.read_bytes()
         index = server.Index()
 
         def embed(parts):
@@ -173,6 +241,8 @@ class PullTests(unittest.TestCase):
         self.assertIn("note", index.files)
         self.assertEqual(index.files["note"]["text"], "new text")
         self.assertEqual(self.manifest(), manifest)
+        self.assertEqual(manifest_path.read_bytes(), manifest_bytes)
+        monitor.check_freshness(self.corpus, 90)
         self.assertEqual(embedding.call_count, 1)
 
     def test_interruption_before_manifest_replace_keeps_old_generation(self):
@@ -230,7 +300,7 @@ class PullTests(unittest.TestCase):
         path = self.corpus / current["text_file"]
         self.assertEqual(path.read_bytes(), b"new text")
         self.assertTrue((self.corpus / "note.txt").exists())
-        self.assertEqual(self.run_pull(result=("error-http-503", None)), 0)
+        self.assertEqual(self.run_pull(result=("error-transient-http-503", None)), 0)
         self.assertEqual((self.corpus / self.manifest()["note"]["text_file"]).read_bytes(),
                          b"new text")
         self.assertFalse((self.corpus / "note.txt").exists())

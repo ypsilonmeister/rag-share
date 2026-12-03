@@ -15,11 +15,13 @@ owner; never commit it). Configuration via environment:
 Exit codes: 0 ok, 2 setup incomplete (key/folder ID missing), 1 error or busy.
 """
 import base64
+import hashlib
 import json
 import os
 import shutil
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -330,6 +332,15 @@ def pull_locked() -> int:
             print(f"legacy text cleanup failed: {exc}", file=sys.stderr)
     if pending and not remaining:
         cleanup_path.unlink()
+    if not failed:
+        success = {
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "manifest_sha256": hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest(),
+        }
+        write_atomic(os.path.join(CORPUS, "last-success.json"),
+                     json.dumps(success, indent=1).encode())
+        print(f"PULL COMPLETE at={success['completed_at']} "
+              f"manifest_sha256={success['manifest_sha256']}")
     print(f"PULL DONE files={len(manifest)} added={added} updated={updated} "
           f"skipped={skipped} failed={failed}")
     return 1 if failed else 0

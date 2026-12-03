@@ -1,0 +1,8 @@
+[Unit]
+Description=Check rag-share corpus freshness
+
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/rag-share
+EnvironmentFile=/path/to/rag-share/rag-share.env
+ExecStart=/path/to/rag-share/venv/bin/python monitor.py freshness
