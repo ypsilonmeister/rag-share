@@ -181,3 +181,82 @@ class IndexTests(unittest.TestCase):
         self.assertFalse(build.is_alive())
         self.assertIn("new", self.index.files)
         self.assertEqual(self.index.read("new")["text"], "new text")
+
+    def search_one(self, text, query):
+        self.write({"note": {"text_file": "note.txt", "name": "note"}},
+                   {"note.txt": text})
+        return self.index.search(query, 5)[0]
+
+    def test_snippet_shows_the_match_not_the_chunk_start(self):
+        text = "## 運用\n\n" + "無関係な文。" * 90 + "\n- 決定: 集合は駅前に変更\n- 次の行"
+        hit = self.search_one(text, "集合は駅前に変更")
+        self.assertIn("集合は駅前に変更", hit["snippet"])
+        self.assertLessEqual(len(hit["snippet"]), 200)
+
+    def test_front_matter_ranks_a_file_but_is_not_the_snippet(self):
+        text = "---\ntitle: 記録\ntags: [固有タグ]\n---\n\n## 本題\n\n本文です。"
+        hit = self.search_one(text, "固有タグ")
+        self.assertEqual(hit["snippet"], "## 本題 本文です。")
+        self.assertEqual(hit["heading"], "本題")
+        only = "---\ntitle: 固有タグ\n---\n"
+        self.assertIn("固有タグ", self.search_one(only, "固有タグ")["snippet"])
+
+    def test_offset_opens_the_matching_section_in_memory_read(self):
+        text = ("---\ntitle: x\n---\r\n\r\n# 週次\n\n## 1. 前半\n\n" + "あ" * 700
+                + "\n\n## 2. 後半\n\n### 決定\n- 会場は図書館にする\n")
+        hit = self.search_one(text, "会場は図書館にする")
+        self.assertEqual(hit["heading"], "週次 > 2. 後半 > 決定")
+        page = self.index.read("note", hit["offset"], 100)
+        self.assertTrue(page["text"].startswith("## 2. 後半"))
+        self.assertIn("会場は図書館にする", page["text"])
+
+    def test_match_past_the_first_window_of_a_long_paragraph(self):
+        text = "## 長文\n" + "あ" * 3000 + "目印の言葉" + "い" * 3000
+        hit = self.search_one(text, "目印の言葉")
+        self.assertIn("目印の言葉", hit["snippet"])
+        self.assertEqual(hit["heading"], "長文")
+        self.assertIn("目印の言葉", self.index.read("note", hit["offset"], 800)["text"])
+
+    def test_semantic_only_hit_falls_back_to_passage_start(self):
+        hit = self.search_one("## 見出し\n\n本文です。", "xyz")
+        self.assertEqual(hit["snippet"], "## 見出し 本文です。")
+        self.assertEqual(hit["offset"], 0)
+
+
+class ChunkTests(unittest.TestCase):
+    def chunks(self, text):
+        return [text[a:b] for a, b in server.chunk_spans(text)[0]]
+
+    def test_sections_are_not_mixed_and_headings_keep_their_text(self):
+        text = "# 題\n\n" + "\n\n".join(
+            f"## {i}\n\n- 事実: " + "あ" * 230 for i in range(6))
+        chunks = self.chunks(text)
+        self.assertEqual(len(chunks), 6)
+        self.assertTrue(chunks[0].startswith("# 題\n\n## 0"))
+        for i, chunk in enumerate(chunks):
+            self.assertIn(f"## {i}\n\n- 事実", chunk)
+            self.assertEqual(chunk.count("## "), 1)
+
+    def test_subheading_moves_with_its_text_on_overflow(self):
+        text = ("## 親\n\n" + "あ" * 700 + "\n\n### 子\n\n" + "い" * 300)
+        self.assertEqual([c[:5].strip() for c in self.chunks(text)], ["## 親", "### 子"])
+
+    def test_hash_lines_in_code_fences_are_not_headings(self):
+        text = "## 手順\n\n```sh\n# コメント\n\n## これも\n```\n\n終わり"
+        spans, headings, _ = server.chunk_spans(text)
+        self.assertEqual([title for _, _, title in headings], ["手順"])
+        self.assertEqual(len(spans), 1)
+
+    def test_all_text_is_covered(self):
+        text = ("---\nid: a\n---\nまえがき\n\n# A\n## B\n" + "う" * 2000
+                + "\n\n" + "え" * 1000 + "\n\n" + "お" * 500 + "\n### C")
+        covered = set()
+        for start, end in server.chunk_spans(text)[0]:
+            self.assertLess(start, end)
+            covered.update(range(start, end))
+        self.assertEqual([c for i, c in enumerate(text)
+                          if i not in covered and not c.isspace()], [])
+
+    def test_empty_text(self):
+        self.assertEqual(self.chunks(""), [])
+        self.assertEqual(self.chunks(" \n\n"), [])

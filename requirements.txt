@@ -6,3 +6,5 @@ numpy
 requests
 cryptography
 PyYAML>=6.0
+# Used by tests/test_sdk.py; mcp 2.4 no longer installs it.
+httpx
