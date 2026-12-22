@@ -14,7 +14,8 @@ access, and arrive here via the pull.
   minmax-normalized brute-force cosine over
   fastembed embeddings (paraphrase-multilingual-mpnet-base-v2, 768-dim)
   + 0.6 * max-normalized BM25 over character bigrams of (title + text).
-  Chunks are ~800 chars with ~100-char overlap (same as the pilot).
+  Chunks are ~800 chars and follow Markdown headings; oversize
+  paragraphs are windowed with ~100-char overlap.
 - Index is in memory; manifest.json is polled every 60s and changed
   files are re-chunked/re-embedded incrementally.
 - Auth: `Authorization: Bearer <token>` on every MCP request. Two token
@@ -87,6 +88,8 @@ PORT = int(os.environ.get("RAG_SHARE_PORT", "8790"))
 POLL_SECONDS = 60
 CHUNK_TARGET = 800
 CHUNK_OVERLAP = 100
+SNIPPET_LENGTH = 200
+SNIPPET_LEAD = 40  # context kept before the first matched character
 COS_WEIGHT = 0.4
 LOG_QUERIES = os.environ.get("RAG_SHARE_LOG_QUERIES", "0") == "1"
 LOG_MAX_BYTES = max(1024, int(os.environ.get("RAG_SHARE_LOG_MAX_BYTES", "1048576")))
@@ -727,29 +730,110 @@ caller_label = contextvars.ContextVar("caller_label", default="none")
 # --------------------------------------------------------------------------
 # index (chunking + hybrid ranking)
 # --------------------------------------------------------------------------
-def chunk_text(text):
-    """Split into ~800-char chunks on paragraph boundaries; oversize
-    paragraphs are windowed with ~100-char overlap."""
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text)]
-    paras = [p for p in paras if p]
-    chunks, cur = [], ""
-    for p in paras:
-        if len(p) > CHUNK_TARGET * 2:
-            if cur:
-                chunks.append(cur)
-                cur = ""
-            step = CHUNK_TARGET - CHUNK_OVERLAP
-            for i in range(0, len(p), step):
-                chunks.append(p[i:i + CHUNK_TARGET])
-            continue
-        if cur and len(cur) + len(p) + 1 > CHUNK_TARGET:
-            chunks.append(cur)
-            cur = p
+FRONT_MATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.S)
+HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+
+
+def text_blocks(text, start=0):
+    """Split text[start:] into (start, end, level, heading_only) blocks.
+
+    A block is a paragraph, or a Markdown heading plus the lines directly
+    under it; level is None for a plain paragraph. Headings inside code
+    fences are ordinary text. Returns (blocks, headings), where headings
+    is [(offset, level, title)]."""
+    blocks, headings = [], []
+    begin = end = level = fence = None
+    heading_only = False
+
+    def flush():
+        nonlocal begin
+        if begin is not None:
+            blocks.append((begin, end, level, heading_only))
+        begin = None
+
+    pos = start
+    for line in text[start:].splitlines(keepends=True):
+        body = line.rstrip()
+        marker = FENCE.match(body)
+        heading = None if fence else HEADING.match(body)
+        if not body:
+            flush()
+        elif heading:
+            flush()
+            begin, end = pos, pos + len(body)
+            level, heading_only = len(heading.group(1)), True
+            headings.append((pos, level, heading.group(2)))
         else:
-            cur = (cur + "\n" + p) if cur else p
-    if cur:
-        chunks.append(cur)
-    return [c for c in chunks if c.strip()]
+            if begin is None:
+                begin, level = pos + len(body) - len(body.lstrip()), None
+            end, heading_only = pos + len(body), False
+        if marker:
+            if fence is None:
+                fence = marker.group(1)
+            elif (marker.group(1).startswith(fence)
+                  and body.strip() == marker.group(1)):
+                fence = None
+        pos += len(line)
+    flush()
+    return blocks, headings
+
+
+def heading_path(headings, offset):
+    """Titles of the headings that enclose offset, outermost first."""
+    path = []
+    for pos, level, title in headings:
+        if pos > offset:
+            break
+        while path and path[-1][0] >= level:
+            path.pop()
+        path.append((level, title))
+    return " > ".join(title for _, title in path)
+
+
+def chunk_spans(text):
+    """Split into ~800-char (start, end) spans of the original text.
+
+    Front matter is a span of its own. Every level 1-2 heading starts a new
+    span, so one span never mixes sections; deeper headings are packed
+    together up to the target size. A heading always stays with the text
+    below it. Oversize paragraphs are windowed with ~100-char overlap.
+    Returns (spans, headings, body_start)."""
+    front = FRONT_MATTER.match(text)
+    body_start = front.end() if front else 0
+    blocks, headings = text_blocks(text, body_start)
+    spans = [(0, len(front.group(0).rstrip()))] if front else []
+    cur = []
+
+    def flush(keep_headings=False):
+        """Emit cur; optionally carry trailing bare headings forward."""
+        nonlocal cur
+        tail = []
+        while keep_headings and cur and cur[-1][3]:
+            tail.insert(0, cur.pop())
+        if cur:
+            spans.append((cur[0][0], cur[-1][1]))
+        cur = tail
+
+    for block in blocks:
+        start, end, level, _ = block
+        if level is not None and level <= 2:
+            flush(keep_headings=True)
+        elif cur and end - cur[0][0] > CHUNK_TARGET:
+            flush(keep_headings=True)
+        if end - start > CHUNK_TARGET * 2:
+            first = cur[0][0] if cur else start
+            cur = []
+            while True:
+                stop = min(first + CHUNK_TARGET, end)
+                spans.append((first, stop))
+                if stop == end:
+                    break
+                first = stop - CHUNK_OVERLAP
+        else:
+            cur.append(block)
+    flush()
+    return spans, headings, body_start
 
 
 def bigrams(s):
@@ -759,7 +843,7 @@ def bigrams(s):
 
 def memory_metadata(text):
     """Read optional record relationships from safe YAML front matter."""
-    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text, re.S)
+    match = FRONT_MATTER.match(text)
     if not match:
         return {}
     try:
@@ -809,19 +893,56 @@ def record_context(file_id, files):
     return {"record": record, "superseded_by": related}
 
 
-def bm25_scores(query, docs):
+def bigram_idf(query, docs):
+    """IDF of each query bigram that occurs in docs."""
     n = len(docs)
-    dl = np.array([len(d) for d in docs], dtype=np.float64)
-    avgdl = dl.mean() if n else 0.0
-    scores = np.zeros(n)
+    idf = {}
     for t in set(bigrams(query)):
+        df = sum(t in d for d in docs)
+        if df:
+            idf[t] = math.log(1 + (n - df + 0.5) / (df + 0.5))
+    return idf
+
+
+def bm25_scores(idf, docs):
+    dl = np.array([len(d) for d in docs], dtype=np.float64)
+    avgdl = dl.mean() if len(docs) else 0.0
+    scores = np.zeros(len(docs))
+    for t, weight in idf.items():
         tf = np.array([d.count(t) for d in docs], dtype=np.float64)
-        df = int((tf > 0).sum())
-        if df == 0:
-            continue
-        idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
-        scores += idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * dl / avgdl))
+        scores += weight * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * dl / avgdl))
     return scores
+
+
+def match_snippet(text, start, end, idf):
+    """Return (snippet, match offset) for the ~200 chars of text[start:end]
+    that cover the most query bigrams, weighted by rarity. Without a keyword
+    match (a purely semantic hit) this is the beginning of the span."""
+    found = []
+    for t in idf:
+        i = text.find(t, start, end)
+        while i >= 0:
+            found.append((i, t))
+            i = text.find(t, i + 1, end)
+    found.sort()
+    match, best, left, total, inside = start, 0.0, 0, 0.0, {}
+    for pos, t in found:
+        if not inside.get(t):
+            total += idf[t]
+        inside[t] = inside.get(t, 0) + 1
+        while pos + 2 - found[left][0] > SNIPPET_LENGTH - SNIPPET_LEAD:
+            gone = found[left][1]
+            inside[gone] -= 1
+            if not inside[gone]:
+                total -= idf[gone]
+            left += 1
+        if total > best + 1e-9:
+            match, best = found[left][0], total
+    # Lead in with a little context, from the start of the line if it is near.
+    begin = max(start, match - SNIPPET_LEAD)
+    begin = max(begin, text.rfind("\n", begin, match) + 1)
+    begin = min(begin, max(start, end - SNIPPET_LENGTH))
+    return " ".join(text[begin:end].split())[:SNIPPET_LENGTH], match
 
 
 class Index:
@@ -829,10 +950,10 @@ class Index:
         self.lock = threading.Lock()
         self.reload_lock = threading.Lock()
         self.manifest_version = None
-        self.files = {}    # fileId -> {modifiedTime, meta, chunks, embs}
+        self.files = {}    # fileId -> {meta, text, spans, headings, embs, ...}
         self.model = None
-        self.chunks = []   # [(fileId, chunk_text)]
-        self.docs = []     # [title + "\n" + chunk_text] for BM25
+        self.chunks = []   # [(fileId, (start, end))]
+        self.docs = []     # [title + heading path + chunk text] for BM25
         self.emb = np.zeros((0, 768), dtype=np.float32)
 
     def _model(self):
@@ -879,18 +1000,26 @@ class Index:
             if cur and cur["text"] == text:
                 entry = dict(cur, meta=meta)
             else:
-                parts = chunk_text(text)
+                spans, headings, body_start = chunk_spans(text)
+                # A continuation chunk no longer contains its heading, so
+                # index every chunk together with its heading path.
+                parts = []
+                for start, end in spans:
+                    path = heading_path(headings, start)
+                    part = text[start:end]
+                    parts.append(path + "\n" + part if path else part)
                 embs = (self._embed(parts) if parts
                         else np.zeros((0, 768), dtype=np.float32))
-                entry = {"meta": meta, "chunks": parts, "embs": embs,
-                         "text": text, "record": memory_metadata(text)}
+                entry = {"meta": meta, "spans": spans, "parts": parts,
+                         "headings": headings, "body_start": body_start,
+                         "embs": embs, "text": text, "record": memory_metadata(text)}
                 log(f"indexed {meta.get('name')} ({len(parts)} chunks)")
             files[fid] = entry
             title = meta.get("name", fid)
-            for part in entry["chunks"]:
-                chunks.append((fid, part))
+            for span, part in zip(entry["spans"], entry["parts"]):
+                chunks.append((fid, span))
                 docs.append(title + "\n" + part)
-            if entry["chunks"]:
+            if entry["spans"]:
                 mats.append(entry["embs"])
         emb = np.vstack(mats) if mats else np.zeros((0, 768), dtype=np.float32)
 
@@ -934,34 +1063,38 @@ class Index:
             return []
         q = self._embed([query])[0]
         cos = emb @ q
-        bm = bm25_scores(query, docs)
+        idf = bigram_idf(query, docs)
+        bm = bm25_scores(idf, docs)
         cos_n = (cos - cos.min()) / max(cos.max() - cos.min(), 1e-9)
         bm_n = bm / bm.max() if bm.max() > 0 else bm
         scores = COS_WEIGHT * cos_n + (1 - COS_WEIGHT) * bm_n
-        # File-level dedupe: keep only the best-scoring chunk per
-        # file, so k results span k distinct files.
-        order = np.argsort(-scores)
+        # File-level dedupe: a file ranks by its best-scoring chunk, so k
+        # results span k distinct files. The passage shown is its best chunk
+        # outside the front matter: tags may rank a file, but say little.
+        ranked, passages = {}, {}
+        for i in np.argsort(-scores, kind="stable"):
+            fid, span = chunks[i]
+            ranked.setdefault(fid, float(scores[i]))
+            if span[0] >= files[fid]["body_start"]:
+                passages.setdefault(fid, span)
         hits = []
-        seen_files = set()
-        for i in order:
-            i = int(i)
-            fid, text = chunks[i]
-            if fid in seen_files:
-                continue
-            seen_files.add(fid)
-            meta = files[fid]["meta"]
+        for fid, score in list(ranked.items())[:k]:
+            entry = files[fid]
+            meta = entry["meta"]
+            start, end = passages.get(fid, (0, len(entry["text"])))
+            snippet, match = match_snippet(entry["text"], start, end, idf)
             hits.append({
-                "score": round(float(scores[i]), 4),
+                "score": round(score, 4),
                 "title": meta.get("name", ""),
                 "fileId": fid,
                 "modifiedTime": meta.get("modifiedTime", ""),
                 "webViewLink": meta.get("webViewLink", ""),
-                "snippet": " ".join(text.split())[:200],
+                "heading": heading_path(entry["headings"], match),
+                "snippet": snippet,
+                "offset": start,
                 "stale": bool(meta.get("stale", False)),
                 **record_context(fid, files),
             })
-            if len(hits) >= k:
-                break
         return hits
 
 
@@ -1010,7 +1143,10 @@ async def memory_search(query: str, k: int = 5) -> str:
     shared by several AI assistants) with hybrid semantic + keyword
     ranking. Returns a JSON text
     result: {query, hits: [{score, title, fileId, modifiedTime,
-    webViewLink, snippet, stale}]}. Read-only; this server never writes."""
+    webViewLink, heading, snippet, offset, stale}]}. heading and snippet show
+    the best-matching passage; pass its offset to memory_read to read on from
+    there. score only ranks hits within one query, it is not an absolute
+    relevance. Read-only; this server never writes."""
     k = max(1, min(int(k or 5), 20))
     hits = await asyncio.to_thread(INDEX.search, query, k)
     access_log(caller_label.get(), "memory_search", query, len(hits))

@@ -13,7 +13,7 @@ static tokens (such as ChatGPT's MCP connector).
 
 Use `memory_search {query, k}` to find documents, then
 `memory_read {file_id, offset: 0, limit: 4000}` with a hit's `fileId` to read
-the indexed text. Follow `next_offset` until it is null to read the entire
+the indexed text, or start at the hit's `offset` to open the matching passage. From offset 0, follow `next_offset` until it is null to read the entire
 document. Offsets and limits count Unicode characters; the maximum page is
 8,000 characters. The response includes `modifiedTime`; restart pagination
 if it changes. Reads use the same authentication as search and accept only
@@ -37,6 +37,12 @@ Google Drive folder ── pull.py (service account, every ~30 min)
 - **Search**: hybrid ranking over an in-memory index. Embeddings use
   `paraphrase-multilingual-mpnet-base-v2` via fastembed (ONNX, local).
   Results are deduplicated per file, so `k` results span `k` files.
+  `score` is normalized per query: it orders the hits, it is not an absolute
+  relevance, and `k` files are returned even when none is a good match.
+- **Passages**: chunks follow Markdown headings (each `#`/`##` section starts
+  a new chunk). A hit's `heading` and `snippet` show the best-matching passage
+  rather than the top of the file; pass its `offset` to `memory_read` to start
+  reading there. Front matter can rank a file but is not used as the snippet.
 - **Read-only by construction**: the server has no write path at all.
   Saving happens through Google Drive, never through the MCP.
 - **Auth, two kinds**: static bearer tokens (stored only as SHA-256
