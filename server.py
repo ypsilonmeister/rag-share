@@ -1172,7 +1172,8 @@ class Index:
             f"reused={reused} cached={cached} embedded={embedded} "
             f"seconds={time.monotonic() - started:.1f}")
         if writable:
-            prune_cache(directory, {entry["key"] for entry in files.values()})
+            prune_cache(directory, {entry["key"] for entry in files.values()
+                                    if entry["key"]})
 
     def read(self, file_id, offset=0, limit=4000):
         """Read an indexed snapshot only, never a caller-supplied path."""

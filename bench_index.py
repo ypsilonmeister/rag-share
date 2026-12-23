@@ -126,6 +126,16 @@ class PeakMemory:
         return {"rss_mb": round(self.rss / 1024, 1), "swap_mb": round(self.swap / 1024, 1)}
 
 
+def full_text(index, fid):
+    """Follow next_offset: one page is at most 8,000 characters."""
+    pages, offset = [], 0
+    while offset is not None:
+        page = index.read(fid, offset, 8000)
+        pages.append(page["text"])
+        offset = page["next_offset"]
+    return "".join(pages)
+
+
 def build(server_path, out):
     """Child process: build the index once and dump what it serves."""
     spec = importlib.util.spec_from_file_location("bench_server", server_path)
@@ -148,7 +158,7 @@ def build(server_path, out):
               "files": len(index.files), "chunks": len(index.chunks),
               "ready": next((m for m in lines if m.startswith("index ready")), None),
               "hits": {query: index.search(query, 10) for query in queries()},
-              "texts": {fid: index.read(fid, 0, 8000)["text"] for fid in index.files}}
+              "texts": {fid: full_text(index, fid) for fid in index.files}}
     Path(out).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 
 

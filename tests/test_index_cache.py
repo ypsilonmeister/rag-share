@@ -254,6 +254,15 @@ class CacheTests(unittest.TestCase):
         self.assertEqual((self.calls, self.entries()), ([], []))
         self.assertEqual(index.read("empty")["text"], "")
 
+    def test_empty_memory_does_not_keep_temporary_files(self):
+        self.publish(dict(self.TEXTS, empty=""))
+        self.start()
+        temporary = self.entries()[0].parent / ("." + "f" * 64 + ".npy.abc.tmp")
+        temporary.write_text("x")
+        self.start()
+        self.assertFalse(temporary.exists())
+        self.assertEqual(len(self.entries()), 3)
+
     @unittest.skipUnless(os.name == "posix", "POSIX permissions")
     def test_cache_is_private(self):
         self.start()
