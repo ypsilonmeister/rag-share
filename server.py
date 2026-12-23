@@ -96,7 +96,9 @@ CHUNK_OVERLAP = 100
 # Part of the cache fingerprint. Bump it whenever the chunking *algorithm* or
 # the stored layout changes: constants are fingerprinted, code is not.
 INDEX_FORMAT = 1
-EMBED_BATCH = 4  # texts per inference run; a larger batch needs more memory
+# Texts per inference run. 1 avoids padding, which made it the fastest and the
+# smallest of 1, 4, 8 and 256 in the real-model measurements (PR #35).
+EMBED_BATCH = 1
 EMBED_DIM = 768
 CACHE_DIR_NAME = re.compile(r"[0-9a-f]{16}")
 # An entry, or a temporary file that _write_secret_file left behind for one.
@@ -1038,10 +1040,10 @@ class Index:
             with self.model_lock:
                 if self.model is None:
                     from fastembed import TextEmbedding
-                    # The arena keeps the largest allocation ever needed.
+                    # Leave the CPU memory arena on: turning it off raised
+                    # the peak of a full build by 70-380 MB (PR #35).
                     self.model = TextEmbedding(model_name=MODEL_NAME,
-                                               cache_dir=MODEL_CACHE,
-                                               enable_cpu_mem_arena=False)
+                                               cache_dir=MODEL_CACHE)
         return self.model
 
     def _embed(self, texts):

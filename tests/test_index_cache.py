@@ -378,7 +378,7 @@ class CacheTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
-    def test_model_is_created_once_with_bounded_memory_options(self):
+    def test_model_is_created_once_and_embeds_one_text_per_run(self):
         created, batches = [], []
         release = threading.Event()
 
@@ -403,8 +403,9 @@ class ModelTests(unittest.TestCase):
                 thread.join(timeout=5)
             index._embed(["x"])
         self.assertEqual(len(created), 1)
-        self.assertIs(created[0]["enable_cpu_mem_arena"], False)
-        self.assertEqual(batches, [server.EMBED_BATCH])
+        # Measured: disabling the arena raises the peak of a full build.
+        self.assertNotIn("enable_cpu_mem_arena", created[0])
+        self.assertEqual(batches, [1])
 
 
 if __name__ == "__main__":
