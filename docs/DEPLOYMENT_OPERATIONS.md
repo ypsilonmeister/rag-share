@@ -63,3 +63,23 @@ systemd では `systemd/rag-share-freshness.service` と `.timer` のパスを�
 Public MCP monitor は既定ブランチから毎時 17 分・47 分（UTC）に実行し、手動実行にも対応する。公開 HTTPS 上で OAuth discovery の公開 URL、未認証 MCP の 401 と Bearer チャレンジ、認証済み `memory_search(k=1)` の期待文書 ID を検証する。応答本文とトークンは監視ログに出さず、異常はジョブ失敗として表示する。手動実行で初回結果と通知先を確認する。公開リポジトリでは 60 日間活動がないとスケジュールが無効化される。 [GitHub Actions のスケジュール仕様](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
 同じ環境変数を使って外部ホストから `python monitor.py public` を実行できる。OAuth ログインやトークン発行は discovery と別の経路であり、この監視の対象外。
+
+## 埋め込みキャッシュと起動確認
+
+`RAG_SHARE_DIR/index-cache/` にファイルごとの埋め込みを保存する（ディレクトリ 0700、ファイル 0600）。記憶の本文に由来するため、コーパスと同じ扱いにする。
+
+- この機能を配備した直後の初回起動は全件を計算する。途中で落ちても、保存済みのファイルは次回に計算しない。
+- 索引を公開するたびに次の 1 行が出る。`reused` はメモリ上の再利用、`cached` はディスクからの読み込み、`embedded` は計算したファイル数。
+
+  ```sh
+  journalctl --user -u home-mcp-rag-share.service -g 'index ready|index cache|index reload failed' --utc
+  ```
+
+  ```
+  index ready: files=… chunks=… reused=… cached=… embedded=… seconds=…
+  ```
+
+- 索引の公開に失敗しても `listening` は出て、検索は空の結果を返し得る。復旧の確認は `index ready` の行と、既知の文書が検索できることで行う。
+- 2 回目の起動で `embedded=0` になることを確認する。`index cache disabled` や `index cache: not writable` が出る場合は、毎回計算し直している。
+- キャッシュはサービス停止中に `index-cache/` を削除すれば、次の起動で作り直される。
+- モデルを読まない自動テストは、実モデルの時間とメモリを保証しない。測定は `bench_index.py --baseline <比較元の server.py>` で行う。`MemAvailable` が 3 GB 未満のホストでは実行されない。本番ホストでは実行しない。

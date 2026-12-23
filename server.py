@@ -17,7 +17,9 @@ access, and arrive here via the pull.
   Chunks are ~800 chars and follow Markdown headings; oversize
   paragraphs are windowed with ~100-char overlap.
 - Index is in memory; manifest.json is polled every 60s and changed
-  files are re-chunked/re-embedded incrementally.
+  files are re-chunked/re-embedded incrementally. Embeddings are also
+  cached per file in ./index-cache, so a restart only embeds text that
+  is not there yet.
 - Auth: `Authorization: Bearer <token>` on every MCP request. Two token
   kinds are accepted: (1) static tokens from tokens.json (mode 0600,
   label -> sha256 hex; hashed and compared in constant time). If
@@ -47,6 +49,8 @@ import contextvars
 import hashlib
 import hmac
 import html
+import importlib.metadata
+import io
 import json
 import math
 import os
@@ -67,6 +71,7 @@ BASE = os.environ.get("RAG_SHARE_DIR",
 CORPUS_DIR = os.path.join(BASE, "corpus")
 MANIFEST_PATH = os.path.join(CORPUS_DIR, "manifest.json")
 MODEL_CACHE = os.path.join(BASE, "model-cache")
+INDEX_CACHE_DIR = os.path.join(BASE, "index-cache")
 TOKENS_PATH = os.path.join(BASE, "tokens.json")
 INITIAL_TOKEN_PATH = os.path.join(BASE, "INITIAL_TOKEN.txt")
 ACCESS_LOG_PATH = os.path.join(BASE, "access.log")
@@ -88,6 +93,14 @@ PORT = int(os.environ.get("RAG_SHARE_PORT", "8790"))
 POLL_SECONDS = 60
 CHUNK_TARGET = 800
 CHUNK_OVERLAP = 100
+# Part of the cache fingerprint. Bump it whenever the chunking *algorithm* or
+# the stored layout changes: constants are fingerprinted, code is not.
+INDEX_FORMAT = 1
+EMBED_BATCH = 4  # texts per inference run; a larger batch needs more memory
+EMBED_DIM = 768
+CACHE_DIR_NAME = re.compile(r"[0-9a-f]{16}")
+# An entry, or a temporary file that _write_secret_file left behind for one.
+CACHE_FILE_NAME = re.compile(r"([0-9a-f]{64})\.npy|\.[0-9a-f]{64}\.npy\..+\.tmp")
 SNIPPET_LENGTH = 200
 SNIPPET_LEAD = 40  # context kept before the first matched character
 COS_WEIGHT = 0.4
@@ -148,11 +161,14 @@ def _sha256_hex(text):
 
 
 def _write_secret_file(path, content):
+    """Atomically replace path with content (str or bytes), mode 0600."""
+    binary = isinstance(content, bytes)
     directory = os.path.dirname(os.path.abspath(path))
     fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".",
                                      suffix=".tmp", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "wb" if binary else "w",
+                       encoding=None if binary else "utf-8") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
@@ -945,6 +961,65 @@ def match_snippet(text, start, end, idf):
     return " ".join(text[begin:end].split())[:SNIPPET_LENGTH], match
 
 
+# --------------------------------------------------------------------------
+# embedding cache: index-cache/<fingerprint>/<hash of the embedded texts>.npy
+# A cache failure only costs time; it never stops the index being published.
+# --------------------------------------------------------------------------
+def entry_key(parts):
+    return _sha256_hex(json.dumps(parts, ensure_ascii=False))
+
+
+def load_embeddings(path, rows):
+    """Return the cached array, or None if it is absent or unusable."""
+    try:
+        with open(path, "rb") as fh:
+            embs = np.load(fh, allow_pickle=False)
+        if (not isinstance(embs, np.ndarray) or embs.dtype != np.float32
+                or embs.shape != (rows, EMBED_DIM) or not np.isfinite(embs).all()
+                or not np.allclose(np.linalg.norm(embs, axis=1), 1, atol=1e-3)):
+            raise ValueError("unexpected content")
+        return embs
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        log(f"index cache: cannot use {os.path.basename(path)}: {exc}")
+        return None
+
+
+def save_embeddings(path, embs):
+    try:
+        buffer = io.BytesIO()
+        np.save(buffer, embs, allow_pickle=False)
+        _write_secret_file(path, buffer.getvalue())
+    except Exception as exc:
+        log(f"index cache: cannot save {os.path.basename(path)}: {exc}")
+
+
+def prune_cache(current, keys):
+    """Delete entries the published index does not use. Only names this
+    server creates are touched."""
+    try:
+        names = os.listdir(INDEX_CACHE_DIR)
+    except OSError as exc:
+        log(f"index cache: cannot prune: {exc}")
+        return
+    for name in names:
+        directory = os.path.join(INDEX_CACHE_DIR, name)
+        if (not CACHE_DIR_NAME.fullmatch(name) or os.path.islink(directory)
+                or not os.path.isdir(directory)):
+            continue
+        keep = keys if directory == current else set()
+        try:
+            for filename in os.listdir(directory):
+                match = CACHE_FILE_NAME.fullmatch(filename)
+                if match and match.group(1) not in keep:
+                    os.unlink(os.path.join(directory, filename))
+            if directory != current and not os.listdir(directory):
+                os.rmdir(directory)
+        except OSError as exc:
+            log(f"index cache: cannot prune {name}: {exc}")
+
+
 class Index:
     def __init__(self):
         self.lock = threading.Lock()
@@ -952,21 +1027,72 @@ class Index:
         self.manifest_version = None
         self.files = {}    # fileId -> {meta, text, spans, headings, embs, ...}
         self.model = None
+        self.model_lock = threading.Lock()
         self.chunks = []   # [(fileId, (start, end))]
         self.docs = []     # [title + heading path + chunk text] for BM25
         self.emb = np.zeros((0, 768), dtype=np.float32)
 
     def _model(self):
         if self.model is None:
-            from fastembed import TextEmbedding
-            self.model = TextEmbedding(model_name=MODEL_NAME,
-                                       cache_dir=MODEL_CACHE)
+            # The watcher and a search may both arrive first; load only once.
+            with self.model_lock:
+                if self.model is None:
+                    from fastembed import TextEmbedding
+                    # The arena keeps the largest allocation ever needed.
+                    self.model = TextEmbedding(model_name=MODEL_NAME,
+                                               cache_dir=MODEL_CACHE,
+                                               enable_cpu_mem_arena=False)
         return self.model
 
     def _embed(self, texts):
-        vecs = list(self._model().embed(texts))
+        vecs = list(self._model().embed(texts, batch_size=EMBED_BATCH))
         arr = np.asarray(vecs, dtype=np.float32)
         return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12)
+
+    def _fingerprint(self):
+        """Hash everything besides the text that shapes an embedding, or
+        None if that cannot be established."""
+        model = self._model()  # a model that fails to load is not a cache error
+        try:
+            # fastembed has no public API for the revision it resolved.
+            snapshot = os.path.normpath(str(model.model._model_dir))
+            if os.path.basename(os.path.dirname(snapshot)) != "snapshots":
+                raise ValueError(f"not a model snapshot: {snapshot}")
+            settings = {"format": INDEX_FORMAT, "chunk_target": CHUNK_TARGET,
+                        "chunk_overlap": CHUNK_OVERLAP, "model": MODEL_NAME,
+                        "revision": os.path.basename(snapshot),
+                        "fastembed": importlib.metadata.version("fastembed")}
+            return _sha256_hex(json.dumps(settings, sort_keys=True))
+        except Exception as exc:
+            log(f"index cache disabled: model revision unknown: {exc}")
+            return None
+
+    def _cache_dir(self):
+        """Return (directory or None, whether it may be written and pruned)."""
+        fingerprint = self._fingerprint()
+        if fingerprint is None:
+            return None, False
+        directory = os.path.join(INDEX_CACHE_DIR, fingerprint[:16])
+        try:
+            for path in (INDEX_CACHE_DIR, directory):
+                os.makedirs(path, mode=0o700, exist_ok=True)
+                os.chmod(path, 0o700)
+        except OSError as exc:
+            log(f"index cache: not writable: {exc}")
+            return directory, False
+        return directory, True
+
+    def _embeddings(self, parts, key, directory, writable):
+        """Return (embeddings of parts, whether they came from the cache)."""
+        path = os.path.join(directory, key + ".npy") if directory else None
+        if path:
+            embs = load_embeddings(path, len(parts))
+            if embs is not None:
+                return embs, True
+        embs = self._embed(parts)
+        if writable:
+            save_embeddings(path, embs)  # now, so an interrupted build resumes
+        return embs, False
 
     def maybe_reload(self):
         if not self.reload_lock.acquire(blocking=False):
@@ -979,6 +1105,7 @@ class Index:
             self.reload_lock.release()
 
     def _reload(self):
+        started = time.monotonic()
         try:
             stat = os.stat(MANIFEST_PATH)
         except FileNotFoundError:
@@ -989,8 +1116,10 @@ class Index:
         with open(MANIFEST_PATH, encoding="utf-8") as fh:
             manifest = json.load(fh)
 
+        directory, writable = self._cache_dir()
         files = {}
         chunks, docs, mats = [], [], []
+        reused = cached = embedded = 0
         for fid, meta in manifest.items():
             path = os.path.join(CORPUS_DIR, meta["text_file"])
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -999,6 +1128,7 @@ class Index:
             cur = self.files.get(fid)
             if cur and cur["text"] == text:
                 entry = dict(cur, meta=meta)
+                reused += 1
             else:
                 spans, headings, body_start = chunk_spans(text)
                 # A continuation chunk no longer contains its heading, so
@@ -1008,12 +1138,20 @@ class Index:
                     path = heading_path(headings, start)
                     part = text[start:end]
                     parts.append(path + "\n" + part if path else part)
-                embs = (self._embed(parts) if parts
-                        else np.zeros((0, 768), dtype=np.float32))
-                entry = {"meta": meta, "spans": spans, "parts": parts,
+                key, from_cache = None, False
+                embs = np.zeros((0, EMBED_DIM), dtype=np.float32)
+                if parts:
+                    key = entry_key(parts)
+                    embs, from_cache = self._embeddings(parts, key,
+                                                        directory, writable)
+                entry = {"meta": meta, "spans": spans, "parts": parts, "key": key,
                          "headings": headings, "body_start": body_start,
                          "embs": embs, "text": text, "record": memory_metadata(text)}
-                log(f"indexed {meta.get('name')} ({len(parts)} chunks)")
+                if from_cache:
+                    cached += 1
+                elif parts:
+                    embedded += 1
+                    log(f"indexed {meta.get('name')} ({len(parts)} chunks)")
             files[fid] = entry
             title = meta.get("name", fid)
             for span, part in zip(entry["spans"], entry["parts"]):
@@ -1030,6 +1168,11 @@ class Index:
         with self.lock:
             self.files, self.chunks, self.docs, self.emb = files, chunks, docs, emb
             self.manifest_version = version
+        log(f"index ready: files={len(files)} chunks={len(chunks)} "
+            f"reused={reused} cached={cached} embedded={embedded} "
+            f"seconds={time.monotonic() - started:.1f}")
+        if writable:
+            prune_cache(directory, {entry["key"] for entry in files.values()})
 
     def read(self, file_id, offset=0, limit=4000):
         """Read an indexed snapshot only, never a caller-supplied path."""
