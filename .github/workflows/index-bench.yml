@@ -1,0 +1,44 @@
+name: Index bench
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/index-bench.yml
+      - bench_index.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: Real-model index benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      PYTHONUTF8: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Extract baseline server.py (6461424)
+        run: git show 6461424:server.py > "$RUNNER_TEMP/baseline-server.py"
+      - name: Run real-model benchmark (baseline / A / B x3 / C)
+        run: |
+          set -o pipefail
+          python bench_index.py --baseline "$RUNNER_TEMP/baseline-server.py" | tee bench-report.json
