@@ -3,6 +3,7 @@ __pycache__
 venv
 corpus
 model-cache
+index-cache
 rag-share.env
 sa-key.json
 tokens.json

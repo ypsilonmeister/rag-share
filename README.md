@@ -27,6 +27,7 @@ Google Drive folder ── pull.py (service account, every ~30 min)
         ▼                and atomically replaces corpus/manifest.json
    corpus/ ── server.py polls manifest.json every 60 s,
         │      re-chunks and re-embeds only changed files
+        │      (embeddings are cached in index-cache/)
         ▼
    MCP clients ── memory_search {query, k} ──► hybrid ranking
                   (0.4 · cosine over multilingual embeddings
@@ -210,7 +211,9 @@ metadata and `WWW-Authenticate` header point at the right place.
 Runtime files (all mode 0600 where they hold secrets, all git-ignored):
 `tokens.json`, `INITIAL_TOKEN.txt`, `oauth-clients.json`,
 `oauth-tokens.json`, `consent-passphrase.txt`, `sa-key.json`,
-`access.log`, plus `corpus/` and `model-cache/`.
+`access.log`, plus `corpus/`, `model-cache/` and `index-cache/`
+(cached embeddings; they are derived from your memories, so keep them as
+private as the corpus).
 
 ## Security notes — read before exposing
 
@@ -231,12 +234,16 @@ Runtime files (all mode 0600 where they hold secrets, all git-ignored):
 ## Design notes
 
 - **Why in-memory?** At personal scale the corpus is small (tens to
-  hundreds of notes). The index is rebuilt from the corpus text files,
-  changed files are re-embedded incrementally, and the embedding model
-  — not the index — dominates memory. Persisting embeddings (e.g. in
-  SQLite, keyed by file ID + modified time) becomes worthwhile once a
-  full restart re-embeds for minutes: roughly at ~1,000 files /
-  ~10 MB of text / ~10k chunks.
+  hundreds of notes) and the index is a few MB; the embedding model — not the
+  index — dominates memory.
+- **Why cache embeddings?** Embedding is the slow part of a build: on a small,
+  memory-pressed host even ~160 files took many minutes on every restart.
+  Each file's embeddings are saved as soon as they are computed, in
+  `index-cache/<settings fingerprint>/<hash of the embedded texts>.npy`, so a
+  restart only embeds text that is new and an interrupted build resumes.
+  Chunking constants, the model revision and the fastembed version are part of
+  the fingerprint. Entries the current index does not use are deleted, and
+  deleting the directory while the server is stopped only costs a rebuild.
 - **Why file-level dedupe?** Memory folders accumulate several files
   about the same topic; without dedupe, top-k results collapse onto
   near-duplicate chunks of one file.

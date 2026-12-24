@@ -15,10 +15,14 @@ class IndexTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         paths = patch.multiple(server, CORPUS_DIR=str(self.root),
-                               MANIFEST_PATH=str(self.root / "manifest.json"))
+                               MANIFEST_PATH=str(self.root / "manifest.json"),
+                               INDEX_CACHE_DIR=str(self.root / "index-cache"))
         paths.start()
         self.addCleanup(paths.stop)
         self.index = server.Index()
+        fingerprint = patch.object(self.index, "_fingerprint", return_value="0" * 64)
+        fingerprint.start()
+        self.addCleanup(fingerprint.stop)
         self.embed = patch.object(self.index, "_embed", side_effect=self.vectors)
         self.embedding = self.embed.start()
         self.addCleanup(self.embed.stop)

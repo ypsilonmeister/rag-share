@@ -233,7 +233,9 @@ class PullTests(unittest.TestCase):
             return np.ones((len(parts), 768), dtype=np.float32)
 
         with patch.multiple(server, CORPUS_DIR=str(self.corpus),
-                            MANIFEST_PATH=str(self.corpus / "manifest.json")), \
+                            MANIFEST_PATH=str(self.corpus / "manifest.json"),
+                            INDEX_CACHE_DIR=str(self.root / "index-cache")), \
+             patch.object(index, "_fingerprint", return_value="0" * 64), \
              patch.object(index, "_embed", side_effect=embed) as embedding:
             for _ in range(3):
                 index.maybe_reload()
